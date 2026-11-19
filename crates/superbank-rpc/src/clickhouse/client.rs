@@ -69,6 +69,7 @@ fn is_read_deadline(error: &ProcessingError) -> bool {
     )
 }
 
+#[cfg(any(test, feature = "disk-cache"))]
 /// Inclusive slot bounds from partition `oldest` to partition `newest` at `width` slots each.
 pub(crate) fn partition_slot_span(width: u64, newest: u64, oldest: u64) -> (u64, u64) {
     (
@@ -1241,6 +1242,7 @@ impl ClickHouseClient {
         }
     }
 
+    #[cfg(any(test, feature = "disk-cache"))]
     /// Scopes a local-cache client to `partitions`: one slot range over them, plus a
     /// partition filter unless they fill that range.
     pub(crate) fn set_cache_partitions(&mut self, partitions: &[u64]) {
