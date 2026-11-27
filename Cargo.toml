@@ -42,6 +42,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [workspace]
 members = [
     "crates/superbank",
+    "crates/superbank-e2e",
     "crates/superbank-rpc",
     "crates/superbank-solparq",
     "crates/superbank-verify",
