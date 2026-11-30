@@ -86,6 +86,11 @@ k6 run tests/k6/scenarios/validation/superbank-rpc-validate-get-transactions-for
 k6 run tests/k6/scenarios/validation/superbank-rpc-validate-agave44.js -e RPC_URL=http://localhost:8899
 # Add -e REFERENCE_RPC_URL=https://your-agave-44-reference for a version-gated 4.4.0 comparison.
 
+# Agave 4.5 block-range context and inflation reward shape
+k6 run tests/k6/scenarios/validation/superbank-rpc-validate-agave45.js -e RPC_URL=http://localhost:8899
+# Add -e REFERENCE_RPC_URL=https://your-agave-45-reference for a version-gated 4.5 comparison.
+# Add -e INFLATION_REWARD_ADDRESS=<stake or vote account> to check the blockRewardAmount field.
+
 # Agave 4.3 request errors (match the configured address limit; 0 disables this check)
 k6 run tests/k6/scenarios/validation/superbank-rpc-validate-agave43.js -e RPC_URL=http://localhost:8899 -e INFLATION_REWARD_MAX_ADDRESSES=100
 

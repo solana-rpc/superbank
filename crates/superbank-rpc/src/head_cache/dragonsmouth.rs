@@ -335,6 +335,11 @@ fn parse_block_rewards(
                 Ok(yellowstone_grpc_proto::prelude::RewardType::VatDebit) => {
                     Some("VATDebit".to_string())
                 }
+                Err(_)
+                    if reward.reward_type == super::convert::REWARD_TYPE_BLOCK_REVENUE_SHARING =>
+                {
+                    Some("BlockRevenueSharing".to_string())
+                }
                 Err(_) => {
                     warn!(
                         slot,
@@ -550,6 +555,25 @@ fn observe_bank_metadata(cache: &HeadCache, session: u64, update: &SubscribeUpda
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_meta_rewards_keep_raw_block_revenue_sharing_and_reject_unknown_types() {
+        let rewards = |reward_type: i32| yellowstone_grpc_proto::prelude::Rewards {
+            rewards: vec![yellowstone_grpc_proto::prelude::Reward {
+                pubkey: "11111111111111111111111111111111".to_owned(),
+                lamports: 7,
+                post_balance: 90,
+                reward_type,
+                commission: String::new(),
+                commission_bps: String::new(),
+            }],
+            num_partitions: None,
+        };
+        let parsed = parse_block_rewards(1, Some(&rewards(7))).expect("known wire value");
+        assert_eq!(parsed.4, vec![Some("BlockRevenueSharing".to_owned())]);
+        assert_eq!(parsed.2, vec![7]);
+        assert!(parse_block_rewards(1, Some(&rewards(8))).is_none());
+    }
 
     fn coverage_events(slot: u64, parent: u64) -> Vec<SubscribeUpdate> {
         use yellowstone_grpc_proto::prelude::{

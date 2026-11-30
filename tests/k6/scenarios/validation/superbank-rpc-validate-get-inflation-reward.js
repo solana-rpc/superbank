@@ -74,6 +74,12 @@ function normalizeInflationRewardResponse(body) {
         entry.commissionBps !== undefined
           ? entry.commissionBps
           : null,
+      // Agave 4.5 always reports the field; older references omit it.
+      blockRewardAmount:
+        Object.prototype.hasOwnProperty.call(entry, 'blockRewardAmount') &&
+        entry.blockRewardAmount !== undefined
+          ? entry.blockRewardAmount
+          : null,
     };
   });
 

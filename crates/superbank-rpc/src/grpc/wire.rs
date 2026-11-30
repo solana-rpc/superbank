@@ -327,6 +327,7 @@ fn encode_reward(reward: &Reward) -> storage_proto::Reward {
 }
 
 fn storage_reward_type(reward_type: RewardType) -> storage_proto::RewardType {
+    // `RewardType` is non-exhaustive; a variant this build does not know encodes as unspecified.
     match reward_type {
         RewardType::Fee => storage_proto::RewardType::Fee,
         RewardType::Rent => storage_proto::RewardType::Rent,
@@ -334,6 +335,8 @@ fn storage_reward_type(reward_type: RewardType) -> storage_proto::RewardType {
         RewardType::Voting => storage_proto::RewardType::Voting,
         RewardType::DeactivatedStake => storage_proto::RewardType::DeactivatedStake,
         RewardType::VATDebit => storage_proto::RewardType::VatDebit,
+        RewardType::BlockRevenueSharing => storage_proto::RewardType::BlockRevenueSharing,
+        _ => storage_proto::RewardType::Unspecified,
     }
 }
 
@@ -794,6 +797,17 @@ mod tests {
         for spelling in ["VATDebit", "validator-admission-ticket-debit"] {
             assert_eq!(reward_type_from_string(spelling) as i32, 6);
         }
+    }
+
+    #[test]
+    fn grpc_reward_wire_emits_block_revenue_sharing_as_seven() {
+        for spelling in ["BlockRevenueSharing", "block-revenue-sharing"] {
+            assert_eq!(reward_type_from_string(spelling) as i32, 7);
+        }
+        assert_eq!(
+            storage_reward_type(RewardType::BlockRevenueSharing) as i32,
+            7
+        );
     }
 
     #[test]

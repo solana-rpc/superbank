@@ -442,6 +442,8 @@ mod tests {
             post_balance: 2,
             commission: None,
             commission_bps: None,
+            block_reward_lamports: 0,
+            first_is_stake: true,
         }
     }
 

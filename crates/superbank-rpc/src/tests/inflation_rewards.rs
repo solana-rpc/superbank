@@ -26,6 +26,8 @@ struct Reward {
     post_balance: u64,
     commission: Option<u8>,
     commission_bps: Option<u16>,
+    block_reward_lamports: u64,
+    first_is_stake: bool,
 }
 
 #[derive(Serialize, clickhouse::Row)]
@@ -88,17 +90,43 @@ async fn non_partitioned_rewards_do_not_require_block_height() {
         post_balance: 100,
         commission: None,
         commission_bps: None,
+        block_reward_lamports: 0,
+        first_is_stake: true,
     }]));
     let response = handle_json_rpc_value(state, &request()).await;
     assert_eq!(response.status(), StatusCode::OK);
     let body = parse_json_value_response(response).await;
     let reward = json!({"epoch": 43, "effectiveSlot": 19_008_000,
-        "amount": 42, "postBalance": 100, "commission": null});
+        "amount": 42, "postBalance": 100, "commission": null, "blockRewardAmount": null});
     assert_eq!(
         body,
         json!({"jsonrpc": "2.0", "id": 1,
         "result": [reward, null, reward]})
     );
+}
+
+#[tokio::test]
+async fn block_reward_amount_is_reported_once_the_feature_is_active() {
+    let mock = Mock::new();
+    let mut state = initialized_state(&mock).await;
+    Arc::get_mut(&mut state)
+        .expect("unshared state")
+        .block_revenue_sharing_activation_slot = Some(0);
+    mock.add(handlers::provide([boundary(None)]));
+    mock.add(handlers::provide([Reward {
+        pubkey: Array([2; 32]),
+        effective_slot: 19_008_000,
+        lamports: 45,
+        post_balance: 100,
+        commission: None,
+        commission_bps: None,
+        block_reward_lamports: 3,
+        first_is_stake: true,
+    }]));
+    let body = parse_json_value_response(handle_json_rpc_value(state, &request()).await).await;
+    let reward = json!({"epoch": 43, "effectiveSlot": 19_008_000,
+        "amount": 45, "postBalance": 100, "commission": null, "blockRewardAmount": 3});
+    assert_eq!(body["result"], json!([reward, null, reward]));
 }
 
 #[tokio::test]
@@ -137,6 +165,8 @@ fn reward(pubkey: u8, slot: u64, lamports: i64) -> Reward {
         post_balance: 100,
         commission: None,
         commission_bps: Some(250),
+        block_reward_lamports: 0,
+        first_is_stake: true,
     }
 }
 
@@ -326,8 +356,7 @@ async fn boundary_unavailable_is_never_cached() {
     assert_eq!(third["result"][0]["amount"], 42);
 }
 
-const STAKE_TYPES: &str =
-    "lowerUTF8(ifNull(reward.4, '')) IN ('staking', 'deactivatedstake', 'deactivated-stake')";
+const STAKE_TYPES: &str = "lowerUTF8(ifNull(reward.4, '')) IN ('staking', 'deactivatedstake', 'deactivated-stake', 'blockrevenuesharing', 'block-revenue-sharing')";
 const VOTE_TYPES: &str = "lowerUTF8(ifNull(reward.4, '')) IN ('voting')";
 
 fn assert_never_selects_vat(query: &str) {
@@ -353,7 +382,7 @@ async fn non_partitioned_boundary_query_selects_both_deactivated_stake_spellings
     );
     let query = boundary_rewards.query().await;
     assert!(
-        query.contains("IN ('staking', 'deactivatedstake', 'deactivated-stake', 'voting')"),
+        query.contains("IN ('staking', 'deactivatedstake', 'deactivated-stake', 'blockrevenuesharing', 'block-revenue-sharing', 'voting')"),
         "{query}"
     );
     assert_never_selects_vat(&query);
@@ -373,11 +402,20 @@ async fn partitioned_queries_select_deactivated_stake_only_from_partition_blocks
     let cold = rewards_body(&state).await;
     assert_eq!(cold["result"], json!([null, null, null]));
     let boundary_query = boundary_rewards.query().await;
-    assert!(boundary_query.contains(VOTE_TYPES), "{boundary_query}");
-    assert!(!boundary_query.contains("staking"), "{boundary_query}");
-    assert!(!boundary_query.contains("deactivated"), "{boundary_query}");
+    // The row filter is the predicate after `AND`; stake types also appear in the aggregates.
+    assert!(
+        boundary_query.contains(&format!("AND {VOTE_TYPES}")),
+        "{boundary_query}"
+    );
+    assert!(
+        !boundary_query.contains(&format!("AND {STAKE_TYPES}")),
+        "{boundary_query}"
+    );
     let partition_query = partition_rewards.query().await;
-    assert!(partition_query.contains(STAKE_TYPES), "{partition_query}");
+    assert!(
+        partition_query.contains(&format!("AND {STAKE_TYPES}")),
+        "{partition_query}"
+    );
     assert!(!partition_query.contains("'voting'"), "{partition_query}");
     assert_never_selects_vat(&partition_query);
 
@@ -1052,7 +1090,8 @@ async fn non_partitioned_epoch_with_block_height_keeps_boundary_stake_rewards() 
     mock.add(handlers::provide([reward(2, BOUNDARY_SLOT, 42)]));
     let first = rewards_body(&state).await;
     let expected = json!({"epoch": 43, "effectiveSlot": BOUNDARY_SLOT,
-        "amount": 42, "postBalance": 100, "commission": null, "commissionBps": 250});
+        "amount": 42, "postBalance": 100, "commission": null, "commissionBps": 250,
+        "blockRewardAmount": null});
     assert_eq!(first["result"], json!([expected, null, expected]));
 
     // The non-partitioned boundary is cached; the stake check does not run again.
@@ -1291,7 +1330,8 @@ async fn reordered_set_with_duplicates_hits_and_keeps_request_shape() {
     queue_non_partitioned(&mock);
     let cold = raw_response(&state, &request_for(&[2, 3, 2])).await;
     let reward = json!({"epoch": 43, "effectiveSlot": BOUNDARY_SLOT,
-        "amount": 42, "postBalance": 100, "commission": null, "commissionBps": 250});
+        "amount": 42, "postBalance": 100, "commission": null, "commissionBps": 250,
+        "blockRewardAmount": null});
     assert_eq!(body_json(&cold)["result"], json!([reward, null, reward]));
 
     let reordered = raw_response(&state, &request_for(&[3, 2, 3, 3, 2])).await;
