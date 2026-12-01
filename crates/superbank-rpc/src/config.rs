@@ -185,6 +185,11 @@ pub struct RpcConfig {
     )]
     pub(crate) get_inflation_reward_max_addresses: usize,
 
+    /// Slot at which the block revenue sharing feature activated on the served cluster.
+    /// Unset means not activated: getInflationReward returns `blockRewardAmount: null`.
+    #[arg(long, env = "BLOCK_REVENUE_SHARING_ACTIVATION_SLOT")]
+    pub(crate) block_revenue_sharing_activation_slot: Option<u64>,
+
     /// Maximum concurrent getInflationReward workflows; zero disables method admission control.
     #[arg(
         long,

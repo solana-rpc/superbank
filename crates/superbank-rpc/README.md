@@ -3,7 +3,7 @@
 Solana-compatible JSON-RPC server backed by ClickHouse tables produced by `superbank` (or any
 writer that matches the same schemas).
 
-See the [Agave 4.4 compatibility and rollout notes](../../docs/agave-4.4-compatibility.md) for request validation, parsed JSON changes, VAT rewards, and ingestion boundaries. Build with the pinned Rust 1.98.1 toolchain.
+See the [Agave 4.4 compatibility and rollout notes](../../docs/agave-4.4-compatibility.md) for request validation, parsed JSON changes, VAT rewards, and ingestion boundaries. See the [Agave 4.5 compatibility notes](../../docs/agave-4.5-compatibility.md) for block revenue sharing rewards and the block-range context check. Build with the pinned Rust 1.99.1 toolchain.
 
 ## Supported methods
 
@@ -48,6 +48,8 @@ Notes:
   Missing rewards are returned as `null` only after the address's required partition is available.
   Dedicated address, concurrency, timeout, thread, memory, and read-byte limits are enabled by
   default. Address-limit rejections use code `-32602` and message `Too many inputs provided; max N`, where N is the configured limit. The default remains 100; set `GET_INFLATION_REWARD_MAX_ADDRESSES=32` for Agave limit parity.
+- `getInflationReward` sums every stake-account reward entry for an address in its reward block into `amount`, and reports the block revenue sharing part as `blockRewardAmount`. The field is `null` until `BLOCK_REVENUE_SHARING_ACTIVATION_SLOT` marks the feature active for the reward epoch. See the [Agave 4.5 compatibility notes](../../docs/agave-4.5-compatibility.md).
+- `getBlocks` and `getBlocksWithLimit` accept `minContextSlot` and return `-32016` when the context slot at the requested commitment is below it.
   Historical non-partitioned rewards do not require block height metadata. Partitioned rewards
   still require it to locate payout blocks and determine reward availability.
   Validated payout boundaries and, once every partition block exists, the epoch's partition
@@ -1069,6 +1071,7 @@ CLI flags and environment variables (see `crates/superbank-rpc/src/config.rs`):
 | `--rpc-max-batch-size` | `RPC_MAX_BATCH_SIZE` | `64` | Maximum number of JSON-RPC calls in a single batch envelope. |
 | `--rpc-batch-concurrency-limit` | `RPC_BATCH_CONCURRENCY_LIMIT` | `8` | Max concurrent item execution within one batch envelope. |
 | `--get-inflation-reward-max-addresses` | `GET_INFLATION_REWARD_MAX_ADDRESSES` | `100` | Maximum addresses accepted by one `getInflationReward` call. `0` disables this admission check; values above 100 are rejected at startup. |
+| `--block-revenue-sharing-activation-slot` | `BLOCK_REVENUE_SHARING_ACTIVATION_SLOT` | unset | Slot at which block revenue sharing activated on the served cluster. Unset means not active: `getInflationReward` returns `blockRewardAmount: null`. |
 | `--get-inflation-reward-max-concurrency` | `GET_INFLATION_REWARD_MAX_CONCURRENCY` | `20` | Maximum active `getInflationReward` ClickHouse workflows per RPC instance. Excess calls fail fast with node-unhealthy (`-32005`); `0` disables this method-level admission check. |
 | `--get-inflation-reward-query-timeout-ms` | `GET_INFLATION_REWARD_QUERY_TIMEOUT_MS` | `5000` | End-to-end ClickHouse budget for HTTP-permit admission plus the targeted boundary and partition lookup. Must be below `RPC_REQUEST_TIMEOUT_MS`. |
 | `--get-inflation-reward-max-threads` | `GET_INFLATION_REWARD_MAX_THREADS` | `2` | ClickHouse `max_threads` applied to every reward lookup query. |

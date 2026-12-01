@@ -38,8 +38,8 @@ export const OFFICIAL_OPTION_FIELDS = {
   getTransactionCount: ['commitment', 'minContextSlot'],
   getLatestBlockhash: ['commitment', 'minContextSlot'],
   getBlockTime: [],
-  getBlocks: ['commitment'],
-  getBlocksWithLimit: ['commitment'],
+  getBlocks: ['commitment', 'minContextSlot'],
+  getBlocksWithLimit: ['commitment', 'minContextSlot'],
   getFirstAvailableBlock: [],
   getInflationReward: ['epoch', 'commitment', 'minContextSlot'],
 };

@@ -447,3 +447,74 @@ async fn agave44_inflation_returns_deactivated_stake_in_both_spellings() {
     }
     cleanup(&client, &cfg).await;
 }
+
+#[tokio::test]
+#[ignore = "requires disposable ClickHouse: DISK_CACHE_TEST_URL"]
+async fn agave45_inflation_sums_block_revenue_sharing_once_per_stored_block() {
+    use crate::solana_sdk::hash::Hash;
+    use solana_epoch_rewards_hasher::EpochRewardsHasher;
+    use std::collections::BTreeMap;
+
+    const PARTITIONS: u64 = 4;
+    const BOUNDARY: u64 = 64;
+    let (client, source, cfg, _) = setup().await;
+    let database = cfg.database.trim_end_matches("_cache");
+    execute(&client, &format!("INSERT INTO {database}.blocks_metadata (slot,parent_slot,blockhash,parent_blockhash,block_time,block_height,executed_transaction_count) SELECT number,number-1,toFixedString('hash',32),toFixedString('hash',32),1700000000+number,number,1 FROM numbers(50,50)")).await;
+    let mut seed = [0u8; 32];
+    seed[..4].copy_from_slice(b"hash");
+    let hasher = EpochRewardsHasher::new(PARTITIONS as usize, &Hash::new_from_array(seed));
+    let partition_slot =
+        |name: &str| BOUNDARY + 1 + hasher.clone().hash_address_to_partition(&address(name)) as u64;
+    let mut slots = BTreeMap::<u64, Vec<(&str, i64, &str)>>::new();
+    slots.insert(BOUNDARY, vec![("vote", 200, "Voting")]);
+    for reward in [
+        ("both", 100, "Staking"),
+        ("both", 7, "BlockRevenueSharing"),
+        ("block", 9, "block-revenue-sharing"),
+        ("stake", 50, "Staking"),
+    ] {
+        slots
+            .entry(partition_slot(reward.0))
+            .or_default()
+            .push(reward);
+    }
+    for (slot, rewards) in &slots {
+        let partitions = (*slot == BOUNDARY).then_some(PARTITIONS);
+        set_rewards(&client, database, *slot, partitions, rewards).await;
+    }
+    // A re-ingested block is stored twice until its parts merge.
+    execute(
+        &client,
+        &format!("SYSTEM STOP MERGES {database}.blocks_metadata"),
+    )
+    .await;
+    execute(&client, &format!("INSERT INTO {database}.blocks_metadata SELECT * FROM {database}.blocks_metadata WHERE slot > {BOUNDARY} AND slot <= {}", BOUNDARY + PARTITIONS)).await;
+
+    let mut state = Arc::try_unwrap(crate::tests::test_state()).ok().unwrap();
+    state.clickhouse = source;
+    state.epoch_schedule = solana_epoch_schedule::EpochSchedule::custom(32, 32, false);
+    state.block_revenue_sharing_activation_slot = Some(32);
+    let state = Arc::new(state);
+    let names = ["both", "block", "stake", "vote"];
+    // The second read takes the cached boundary and the folded query.
+    let cold = inflation_result(&state, 1, &names).await;
+    assert_eq!(inflation_result(&state, 1, &names).await, cold);
+    for (index, name, amount, block_amount, post_balance) in [
+        (0, "both", 107, json!(7), 1_100),
+        (1, "block", 9, json!(9), 1_009),
+        (2, "stake", 50, json!(0), 1_050),
+        (3, "vote", 200, Value::Null, 1_200),
+    ] {
+        let reward = &cold[index];
+        assert_eq!(reward["amount"], amount, "{name}");
+        assert_eq!(reward["blockRewardAmount"], block_amount, "{name}");
+        assert_eq!(reward["postBalance"], post_balance, "{name}");
+        let slot = if name == "vote" {
+            BOUNDARY
+        } else {
+            partition_slot(name)
+        };
+        assert_eq!(reward["effectiveSlot"], slot, "{name}");
+    }
+    cleanup(&client, &cfg).await;
+}

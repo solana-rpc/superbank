@@ -44,6 +44,8 @@ pub(crate) struct AppState {
     pub(crate) rpc_max_batch_size: usize,
     pub(crate) rpc_batch_concurrency_limit: usize,
     pub(crate) get_inflation_reward_max_addresses: Option<usize>,
+    /// Activation slot of the block revenue sharing feature; `None` while it is not active.
+    pub(crate) block_revenue_sharing_activation_slot: Option<u64>,
     pub(crate) get_inflation_reward_sem: Option<Arc<Semaphore>>,
     pub(crate) latest_slot_cache: LatestSlotCache,
     pub(crate) latest_block_height_cache: LatestBlockHeightCache,
