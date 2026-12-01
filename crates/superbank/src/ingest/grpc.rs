@@ -2293,8 +2293,14 @@ fn convert_return_data(
     ))
 }
 
+/// Wire value of `BlockRevenueSharing`, which the pinned Yellowstone enum does not name.
+const REWARD_TYPE_BLOCK_REVENUE_SHARING: i32 = 7;
+
 fn reward_type_to_string(value: i32) -> Option<String> {
     use yellowstone_grpc_proto::prelude::RewardType;
+    if value == REWARD_TYPE_BLOCK_REVENUE_SHARING {
+        return Some("BlockRevenueSharing".to_owned());
+    }
     let reward_type = RewardType::try_from(value).ok()?;
     (reward_type != RewardType::Unspecified).then(|| reward_type.as_str_name().to_owned())
 }
@@ -2441,13 +2447,14 @@ mod tests {
             (4, "Voting"),
             (5, "DeactivatedStake"),
             (6, "VATDebit"),
+            (7, "BlockRevenueSharing"),
         ] {
             assert_eq!(
                 super::reward_type_to_string(wire).as_deref(),
                 Some(expected)
             );
         }
-        for wire in [i32::MIN, -1, 0, 7, i32::MAX] {
+        for wire in [i32::MIN, -1, 0, 8, i32::MAX] {
             assert_eq!(super::reward_type_to_string(wire), None);
         }
     }

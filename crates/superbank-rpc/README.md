@@ -3,7 +3,7 @@
 Solana-compatible JSON-RPC server backed by ClickHouse tables produced by `superbank` (or any
 writer that matches the same schemas).
 
-See the [Agave 4.4 compatibility and rollout notes](../../docs/agave-4.4-compatibility.md) for request validation, parsed JSON changes, VAT rewards, and ingestion boundaries. Build with the pinned Rust 1.98.1 toolchain.
+See the [Agave 4.4 compatibility and rollout notes](../../docs/agave-4.4-compatibility.md) for request validation, parsed JSON changes, VAT rewards, and ingestion boundaries. See the [Agave 4.5 compatibility notes](../../docs/agave-4.5-compatibility.md) for block revenue sharing rewards and the block-range context check. Build with the pinned Rust 1.99.1 toolchain.
 
 ## Supported methods
 
@@ -48,6 +48,8 @@ Notes:
   Missing rewards are returned as `null` only after the address's required partition is available.
   Dedicated address, concurrency, timeout, thread, memory, and read-byte limits are enabled by
   default. Address-limit rejections use code `-32602` and message `Too many inputs provided; max N`, where N is the configured limit. The default remains 100; set `GET_INFLATION_REWARD_MAX_ADDRESSES=32` for Agave limit parity.
+- `getInflationReward` sums every stake-account reward entry for an address in its reward block into `amount`, and reports the block revenue sharing part as `blockRewardAmount`. The field is `null` until `BLOCK_REVENUE_SHARING_ACTIVATION_SLOT` marks the feature active for the reward epoch. See the [Agave 4.5 compatibility notes](../../docs/agave-4.5-compatibility.md).
+- `getBlocks` and `getBlocksWithLimit` accept `minContextSlot` and return `-32016` when the context slot at the requested commitment is below it.
   Historical non-partitioned rewards do not require block height metadata. Partitioned rewards
   still require it to locate payout blocks and determine reward availability.
   Validated payout boundaries and, once every partition block exists, the epoch's partition
@@ -159,6 +161,17 @@ a topology change requires restart and successful preflight.
 Successful reads consume the complete response, including EOF after a single-row result,
 before releasing admission. A valid first row does not hide a later stream or decoding
 error. Successful EOF generates no verification probes and permits connection reuse.
+
+The read guard makes admission ownership explicit:
+
+| State | Event | Result |
+| --- | --- | --- |
+| `Prepared` | Submit the read | `Submitted`; keep admission. |
+| `Prepared` | Drop or fail before submission | Release admission without verification. |
+| `Submitted` | Consume successful EOF | `Released`; release all associated permits without verification. |
+| `Submitted` | Drop, timeout, or stream error | Close the response, then apply the endpoint's abandonment policy. |
+| `Released` | Drop or repeat completion | No verification or further admission work. |
+
 Dropping a query before submission releases its admission immediately. Once submitted,
 abandonment closes the data response before scheduling verification and retains its read
 and associated workflow permits until termination is confirmed, or for primary and shard
@@ -663,6 +676,14 @@ source page answers alone and a pending local read is cancelled. If the source f
 still waits for a complete local page before it returns the error. A request whose `before`/`until`
 cursor is left to the source page query (`CLICKHOUSE_GSFA_INLINE_CURSOR`, below) is not raced: the
 local page cannot be bounded by a cursor it does not know.
+`superbank_disk_cache_gsfa_race_total` counts each race once by `result`: `local_served` (a
+complete local page answered), `primary_first` (the source page answered before the local page
+settled), or, when the local page settled first and the source page answered, `local_empty` and
+`local_short` (the page reached the coverage floor with no rows, or with fewer than `limit` rows)
+and `local_unavailable` (no page: not ready, busy, timeout, probe budget, query error, or an
+unproven tip gap). `primary_error` counts a source error that no complete local page replaced, and
+`cancelled` a request dropped before its race ended. With request label capture on (see Metrics),
+it also carries `x_endpoint` and the other request labels.
 
 The local tip trails the source's finalized tip by the forwarder lag (at least
 `DISK_CACHE_REPAIR_MIN_LAG_SLOTS`), so a newest-first address page whose request window extends above
@@ -1054,6 +1075,7 @@ CLI flags and environment variables (see `crates/superbank-rpc/src/config.rs`):
 | `--rpc-max-batch-size` | `RPC_MAX_BATCH_SIZE` | `64` | Maximum number of JSON-RPC calls in a single batch envelope. |
 | `--rpc-batch-concurrency-limit` | `RPC_BATCH_CONCURRENCY_LIMIT` | `8` | Max concurrent item execution within one batch envelope. |
 | `--get-inflation-reward-max-addresses` | `GET_INFLATION_REWARD_MAX_ADDRESSES` | `100` | Maximum addresses accepted by one `getInflationReward` call. `0` disables this admission check; values above 100 are rejected at startup. |
+| `--block-revenue-sharing-activation-slot` | `BLOCK_REVENUE_SHARING_ACTIVATION_SLOT` | unset | Slot at which block revenue sharing activated on the served cluster. Unset means not active: `getInflationReward` returns `blockRewardAmount: null`. |
 | `--get-inflation-reward-max-concurrency` | `GET_INFLATION_REWARD_MAX_CONCURRENCY` | `20` | Maximum active `getInflationReward` ClickHouse workflows per RPC instance. Excess calls fail fast with node-unhealthy (`-32005`); `0` disables this method-level admission check. |
 | `--get-inflation-reward-query-timeout-ms` | `GET_INFLATION_REWARD_QUERY_TIMEOUT_MS` | `5000` | End-to-end ClickHouse budget for HTTP-permit admission plus the targeted boundary and partition lookup. Must be below `RPC_REQUEST_TIMEOUT_MS`. |
 | `--get-inflation-reward-max-threads` | `GET_INFLATION_REWARD_MAX_THREADS` | `2` | ClickHouse `max_threads` applied to every reward lookup query. |
@@ -1429,7 +1451,7 @@ Route normalization metric:
 
 Request-scoped metric families:
 
-- `rpc_requests`, `rpc_response_time_seconds`, `rpc_inflight_requests`, `rpc_timeouts`, `rpc_response_overhead_seconds`, `rpc_blocks_slots_returned`, `rpc_batch_requests`, `rpc_batch_items`, `rpc_batch_size`, `rpc_batch_rejected_total`, `rpc_backend_errors`, `rpc_clickhouse_duration_seconds`, `rpc_clickhouse_received_bytes`, `rpc_clickhouse_decoded_bytes`, `rpc_clickhouse_timeouts`, `rpc_clickhouse_query_cache_total`, `rpc_clickhouse_query_cache_settings_total` can include `x_endpoint`, `x_rpc_node`, `x_subscription_id`, and `x_account_id` when each capture option is enabled.
+- `rpc_requests`, `rpc_response_time_seconds`, `rpc_inflight_requests`, `rpc_timeouts`, `rpc_response_overhead_seconds`, `rpc_blocks_slots_returned`, `rpc_batch_requests`, `rpc_batch_items`, `rpc_batch_size`, `rpc_batch_rejected_total`, `rpc_backend_errors`, `rpc_clickhouse_duration_seconds`, `rpc_clickhouse_received_bytes`, `rpc_clickhouse_decoded_bytes`, `rpc_clickhouse_timeouts`, `rpc_clickhouse_query_cache_total`, `rpc_clickhouse_query_cache_settings_total`, `disk_cache_gsfa_race` can include `x_endpoint`, `x_rpc_node`, `x_subscription_id`, and `x_account_id` when each capture option is enabled.
 - For those labels, values are `missing|<raw-value>` for enabled capture; disabled capture omits the label.
 - `rpc_requests` and `rpc_response_time_seconds` use `status="abandoned"` for requests dropped before a response existed, so cancelled requests keep their latency.
 - `rpc_clickhouse_timeouts` carries `target`: `primary`, or `cache`/`background` for the local disk cache, which reuses primary operation names.

@@ -316,8 +316,14 @@ fn convert_rewards(rewards: &[yellowstone_grpc_proto::prelude::Reward]) -> Rewar
     )
 }
 
+/// Wire value of `BlockRevenueSharing`, which the pinned Yellowstone enum does not name.
+pub(super) const REWARD_TYPE_BLOCK_REVENUE_SHARING: i32 = 7;
+
 pub(super) fn reward_type_to_string(value: i32) -> Option<String> {
     use yellowstone_grpc_proto::prelude::RewardType;
+    if value == REWARD_TYPE_BLOCK_REVENUE_SHARING {
+        return Some("BlockRevenueSharing".to_owned());
+    }
     let reward_type = RewardType::try_from(value).ok()?;
     (reward_type != RewardType::Unspecified).then(|| reward_type.as_str_name().to_owned())
 }
@@ -668,13 +674,14 @@ mod agave_43_tests {
             (4, "Voting"),
             (5, "DeactivatedStake"),
             (6, "VATDebit"),
+            (7, "BlockRevenueSharing"),
         ] {
             assert_eq!(
                 super::reward_type_to_string(wire).as_deref(),
                 Some(expected)
             );
         }
-        for wire in [i32::MIN, -1, 0, 7, i32::MAX] {
+        for wire in [i32::MIN, -1, 0, 8, i32::MAX] {
             assert_eq!(super::reward_type_to_string(wire), None);
         }
     }
@@ -697,6 +704,21 @@ mod agave_43_tests {
         assert_eq!(bps, vec![None]);
         assert_eq!(reward_type_to_string(0), None);
         assert_eq!(reward_type_to_string(-1), None);
-        assert_eq!(reward_type_to_string(7), None);
+        assert_eq!(reward_type_to_string(8), None);
+    }
+
+    #[test]
+    fn raw_block_revenue_sharing_survives_head_cache_reward_conversion() {
+        let rewards = vec![yellowstone_grpc_proto::prelude::Reward {
+            pubkey: "11111111111111111111111111111111".to_owned(),
+            lamports: 7,
+            post_balance: 90,
+            reward_type: REWARD_TYPE_BLOCK_REVENUE_SHARING,
+            commission: String::new(),
+            commission_bps: String::new(),
+        }];
+        let (_, lamports, _, types, _, _) = convert_rewards(&rewards);
+        assert_eq!(types, vec![Some("BlockRevenueSharing".to_owned())]);
+        assert_eq!(lamports, vec![7]);
     }
 }
