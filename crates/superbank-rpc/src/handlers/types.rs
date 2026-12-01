@@ -38,6 +38,7 @@ pub(crate) struct GetSignaturesForAddressOptions {
 pub(crate) struct GetBlocksConfig {
     #[serde(flatten)]
     pub(crate) commitment: Option<CommitmentConfig>,
+    pub(crate) min_context_slot: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -263,6 +264,7 @@ pub(crate) struct InflationRewardInfo {
     pub(crate) commission: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) commission_bps: Option<u16>,
+    pub(crate) block_reward_amount: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]

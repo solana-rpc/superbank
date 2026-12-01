@@ -930,6 +930,7 @@ fn parse_reward_type_name(value: &str) -> Result<RewardType, TransactionHydratio
         "voting" => RewardType::Voting,
         "deactivatedstake" | "deactivated-stake" => RewardType::DeactivatedStake,
         "vatdebit" | "validator-admission-ticket-debit" => RewardType::VATDebit,
+        "blockrevenuesharing" | "block-revenue-sharing" => RewardType::BlockRevenueSharing,
         _ => {
             return Err(TransactionHydrationError::InvalidStoredMetadata(format!(
                 "unknown reward type '{value}'"
@@ -961,6 +962,8 @@ mod tests {
             ("VOTING", RewardType::Voting),
             ("DeactivatedStake", RewardType::DeactivatedStake),
             ("deactivated-stake", RewardType::DeactivatedStake),
+            ("BlockRevenueSharing", RewardType::BlockRevenueSharing),
+            ("block-revenue-sharing", RewardType::BlockRevenueSharing),
         ];
 
         for (input, expected) in cases {

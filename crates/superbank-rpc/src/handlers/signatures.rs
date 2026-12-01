@@ -663,7 +663,7 @@ async fn serial_gsfa_page(
 /// complete local page never needed the primary. The losing local read is dropped, which
 /// releases its permit when its response closes. A losing primary read is left to drain
 /// on its own task: dropping a submitted primary read would retain its admission until
-/// the server confirms termination.
+/// the server confirms termination. Each race counts one `disk_cache_gsfa_race` result.
 #[cfg(feature = "disk-cache")]
 pub(crate) async fn race_gsfa_page(
     local: impl std::future::Future<Output = Option<crate::disk_cache::DiskGsfaPage>>,
@@ -677,17 +677,28 @@ pub(crate) async fn race_gsfa_page(
     let local = std::pin::pin!(local);
     // Poll the primary first so its request is sent before the local page's
     // synchronous candidate filtering runs.
+    let mut race = metrics::GsfaRace::start();
     match select(primary, local).await {
-        Either::Left((Ok((records, timings)), _)) => Ok((records, timings, None)),
+        Either::Left((Ok((records, timings)), _)) => {
+            race.finish("primary_first");
+            Ok((records, timings, None))
+        }
         Either::Left((Err(err), local)) => match local.await {
-            Some(page) if !page.reached_floor => Ok((
-                Vec::new(),
-                crate::clickhouse::QueryTimings::zero(),
-                Some(page),
-            )),
-            _ => Err(err),
+            Some(page) if !page.reached_floor => {
+                race.finish("local_served");
+                Ok((
+                    Vec::new(),
+                    crate::clickhouse::QueryTimings::zero(),
+                    Some(page),
+                ))
+            }
+            _ => {
+                race.finish("primary_error");
+                Err(err)
+            }
         },
         Either::Right((Some(page), primary)) if !page.reached_floor => {
+            race.finish("local_served");
             let inherited_admission = crate::clickhouse::read_query::admission::current();
             tokio::spawn(crate::clickhouse::read_query::admission::scope_with(
                 inherited_admission,
@@ -701,9 +712,27 @@ pub(crate) async fn race_gsfa_page(
                 Some(page),
             ))
         }
-        Either::Right((_, primary)) => primary
-            .await
-            .map(|(records, timings)| (records, timings, None)),
+        Either::Right((page, primary)) => {
+            let result = local_race_result(page.as_ref());
+            let primary = primary.await;
+            race.finish(if primary.is_ok() {
+                result
+            } else {
+                "primary_error"
+            });
+            primary.map(|(records, timings)| (records, timings, None))
+        }
+    }
+}
+
+/// The race result for a local page that cannot answer alone: short at the coverage floor
+/// (with or without rows), or none (not ready, busy, timeout, probe budget, error, tip gap).
+#[cfg(feature = "disk-cache")]
+fn local_race_result(page: Option<&crate::disk_cache::DiskGsfaPage>) -> &'static str {
+    match page {
+        None => "local_unavailable",
+        Some(page) if page.records.is_empty() => "local_empty",
+        Some(_) => "local_short",
     }
 }
 
@@ -854,10 +883,8 @@ fn watermark_provable(
     false
 }
 
-/// A no-cursor page for an address with an empty-address watermark: the local page serves
-/// when it is complete, or when it covers `(watermark, local tip]` and the head cache proves
-/// everything above the local tip. Otherwise the primary serves alone, since the local page is
-/// already known to be short.
+/// A no-cursor page for an address with an empty-address watermark: the local page over
+/// `(watermark, local tip]` serves when full or proven to the watermark, else the primary.
 #[cfg(all(feature = "grpc-head-cache", feature = "disk-cache"))]
 #[allow(clippy::too_many_arguments)]
 async fn watermark_gsfa_page(
@@ -878,26 +905,33 @@ async fn watermark_gsfa_page(
 )> {
     use crate::disk_cache::gsfa_watermark::local_page_reaches_watermark;
     let local = disk
-        .signatures_for_address_until(address_pubkey, None, None, limit as usize, deadline)
+        .signatures_for_address_until(
+            address_pubkey,
+            None,
+            Some(SlotBoundary::Slot(watermark)),
+            limit as usize,
+            deadline,
+        )
         .await;
+    // The read stops at the watermark, so the page length decides: `reached_floor` is set
+    // only when the coverage floor sits above the watermark.
     let outcome = match &local {
-        Some(page) if !page.reached_floor => "complete",
-        Some(page)
-            if local_page_reaches_watermark(page.floor, watermark)
-                && head_proves_above(cache, page.tip, commitment) =>
-        {
-            "hit"
-        }
+        Some(page) if page.records.len() >= limit as usize => "complete",
         Some(page) if !local_page_reaches_watermark(page.floor, watermark) => "floor_gap",
+        Some(page) if head_proves_above(cache, page.tip, commitment) => "hit",
         Some(_) => "head_unproven",
         None => "local_unavailable",
     };
     metrics::disk_cache_read("gsfa_empty_watermark", outcome);
     match local {
+        // A hit ends short at the watermark, so the route credits the tier that gave rows.
         Some(page) if outcome == "complete" || outcome == "hit" => Ok((
             Vec::new(),
             crate::clickhouse::QueryTimings::zero(),
-            Some(page),
+            Some(crate::disk_cache::DiskGsfaPage {
+                reached_floor: outcome == "hit",
+                ..page
+            }),
         )),
         _ => {
             route.source_clickhouse();

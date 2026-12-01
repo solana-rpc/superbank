@@ -204,6 +204,40 @@ fn parse_get_inflation_reward_config(
     }
 }
 
+/// Enforces `minContextSlot` for getBlocks and getBlocksWithLimit against the context slot at
+/// the requested commitment.
+async fn reject_blocks_below_min_context_slot(
+    state: &AppState,
+    route: &mut RouteMetric,
+    id: &Value,
+    operation: &'static str,
+    config: &GetBlocksConfig,
+) -> Option<Response> {
+    let min_context_slot = config.min_context_slot.filter(|slot| *slot > 0)?;
+    let commitment = config.commitment.unwrap_or_default();
+    let context_slot = match state
+        .resolve_latest_slot_with_source(operation, commitment.commitment)
+        .await
+    {
+        Ok((slot, _)) => slot,
+        Err(e) => {
+            metrics::backend_error("get_latest_finalized_slot");
+            error!("Failed to fetch latest slot for {operation}: {e}");
+            return Some(json_rpc_internal_error_response(id.clone()));
+        }
+    };
+    if context_slot >= min_context_slot {
+        return None;
+    }
+    route.rpc_error();
+    Some(json_rpc_error_response(
+        id.clone(),
+        JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED as i32,
+        "Minimum context slot has not been reached",
+        Some(json!({ "contextSlot": context_slot })),
+    ))
+}
+
 fn reject_unsupported_blocks_commitment(
     state: &AppState,
     route: &mut RouteMetric,
@@ -2344,6 +2378,12 @@ pub(crate) async fn handle_get_blocks(
         }
     }
 
+    if let Some(resp) =
+        reject_blocks_below_min_context_slot(&state, &mut route, &id, "get_blocks", &config).await
+    {
+        return Ok(resp);
+    }
+
     let mut observation = RangeObservation::new(route.method());
     let range = match resolve_range(
         &state,
@@ -2466,6 +2506,18 @@ pub(crate) async fn handle_get_blocks_with_limit(
             ),
             None,
         ));
+    }
+
+    if let Some(resp) = reject_blocks_below_min_context_slot(
+        &state,
+        &mut route,
+        &id,
+        "get_blocks_with_limit",
+        &config,
+    )
+    .await
+    {
+        return Ok(resp);
     }
 
     let timings = QueryTimings {
@@ -2611,10 +2663,15 @@ fn inflation_reward_availability_error(
 fn inflation_reward_result(
     requested_pubkeys: &[[u8; 32]],
     epoch: u64,
+    block_rewards_enabled: bool,
     reward_rows: Vec<InflationRewardRecord>,
 ) -> Vec<Option<InflationRewardInfo>> {
     let mut rewards_by_pubkey = HashMap::with_capacity(reward_rows.len());
     for row in reward_rows {
+        // Agave reports zero for a stake account without block rewards, and null for a vote account.
+        let block_reward_amount = (block_rewards_enabled
+            && (row.first_is_stake || row.block_reward_lamports > 0))
+            .then_some(row.block_reward_lamports);
         rewards_by_pubkey.insert(
             row.pubkey,
             InflationRewardInfo {
@@ -2624,6 +2681,7 @@ fn inflation_reward_result(
                 post_balance: row.post_balance,
                 commission: row.commission,
                 commission_bps: row.commission_bps,
+                block_reward_amount,
             },
         );
     }
@@ -2632,6 +2690,18 @@ fn inflation_reward_result(
         .iter()
         .map(|pubkey| rewards_by_pubkey.get(pubkey).cloned())
         .collect()
+}
+
+/// Whether block revenue sharing was active for the whole of `epoch`, as Agave decides it:
+/// the feature activated before the first slot of the following epoch.
+fn block_rewards_enabled_for_epoch(
+    activation_slot: Option<u64>,
+    epoch: u64,
+    schedule: &solana_epoch_schedule::EpochSchedule,
+) -> bool {
+    activation_slot.is_some_and(|activation_slot| {
+        activation_slot < schedule.get_first_slot_in_epoch(epoch.saturating_add(1))
+    })
 }
 
 pub(crate) async fn handle_get_inflation_reward(
@@ -2845,7 +2915,17 @@ pub(crate) async fn handle_get_inflation_reward(
         unreachable!("availability outcomes return before reward mapping")
     };
 
-    let rewards = inflation_reward_result(&requested_pubkeys, epoch, reward_rows);
+    let block_rewards_enabled = block_rewards_enabled_for_epoch(
+        state.block_revenue_sharing_activation_slot,
+        epoch,
+        &state.epoch_schedule,
+    );
+    let rewards = inflation_reward_result(
+        &requested_pubkeys,
+        epoch,
+        block_rewards_enabled,
+        reward_rows,
+    );
 
     route.success();
     let mut resp = json_rpc_success_response(id, json!(rewards));
@@ -3772,6 +3852,7 @@ mod tests {
         let result = inflation_reward_result(
             &[rewarded, missing, rewarded],
             1_018,
+            false,
             vec![InflationRewardRecord {
                 pubkey: rewarded,
                 effective_slot: 440_208_017,
@@ -3779,6 +3860,8 @@ mod tests {
                 post_balance: 1_000,
                 commission: Some(5),
                 commission_bps: Some(500),
+                block_reward_lamports: 0,
+                first_is_stake: true,
             }],
         );
 
@@ -3792,6 +3875,59 @@ mod tests {
             assert_eq!(reward.effective_slot, 440_208_017);
             assert_eq!(reward.amount, 42);
         }
+    }
+
+    #[test]
+    fn block_reward_amount_follows_agave_for_stake_vote_and_disabled_epochs() {
+        let record =
+            |pubkey: u8, block_reward_lamports: u64, first_is_stake: bool| InflationRewardRecord {
+                pubkey: [pubkey; 32],
+                effective_slot: 9,
+                lamports: 45,
+                post_balance: 1_000,
+                commission: None,
+                commission_bps: None,
+                block_reward_lamports,
+                first_is_stake,
+            };
+        let rows = vec![record(1, 3, true), record(2, 0, true), record(3, 0, false)];
+        let requested = [[1u8; 32], [2u8; 32], [3u8; 32]];
+        let amounts = |enabled: bool| {
+            inflation_reward_result(&requested, 7, enabled, rows.clone())
+                .into_iter()
+                .map(|reward| {
+                    let reward = reward.expect("rewarded");
+                    assert_eq!(reward.amount, 45);
+                    reward.block_reward_amount
+                })
+                .collect::<Vec<_>>()
+        };
+        // Stake account with block rewards, stake account without, vote account.
+        assert_eq!(amounts(true), vec![Some(3), Some(0), None]);
+        assert_eq!(amounts(false), vec![None, None, None]);
+
+        let serialized = serde_json::to_value(
+            inflation_reward_result(&requested, 7, false, rows.clone())[0]
+                .as_ref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(serialized["blockRewardAmount"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn block_rewards_are_enabled_from_the_first_full_epoch_after_activation() {
+        let schedule = EpochSchedule::without_warmup();
+        let first_slot = |epoch| schedule.get_first_slot_in_epoch(epoch);
+        let enabled = |activation, epoch| {
+            super::block_rewards_enabled_for_epoch(activation, epoch, &schedule)
+        };
+        assert!(!enabled(None, 10));
+        // Activation at the first slot of epoch 10 covers rewards earned in epoch 10 and later.
+        assert!(!enabled(Some(first_slot(10)), 9));
+        assert!(enabled(Some(first_slot(10)), 10));
+        assert!(enabled(Some(first_slot(10)), 11));
+        assert!(!enabled(Some(first_slot(10)), 8));
     }
 
     #[test]

@@ -33,4 +33,6 @@ jobs:
           # Reassess these exclusions when updating that dependency chain.
           # RUSTSEC-2026-0391/0398/0403 hit zstd 0.13.3, which tonic and parquet 59 require; zstd 0.13 has no fix.
           # Neither crate calls the affected with_context, seekable or write::Decoder APIs. Drop them once both move to zstd 0.14.
-          ignore: RUSTSEC-2024-0375,RUSTSEC-2025-0012,RUSTSEC-2025-0141,RUSTSEC-2024-0388,RUSTSEC-2024-0384,RUSTSEC-2024-0436,RUSTSEC-2025-0134,RUSTSEC-2021-0145,RUSTSEC-2026-0097,RUSTSEC-2026-0194,RUSTSEC-2026-0195,RUSTSEC-2026-0391,RUSTSEC-2026-0398,RUSTSEC-2026-0403
+          # RUSTSEC-2026-0620 hits curve25519-dalek 4.1.3, which the Solana crates require; the fix is in 5.1.0 only.
+          # The affected AVX-512 backend in 4.1.3 builds on nightly only, and the pinned toolchain is stable.
+          ignore: RUSTSEC-2024-0375,RUSTSEC-2025-0012,RUSTSEC-2025-0141,RUSTSEC-2024-0388,RUSTSEC-2024-0384,RUSTSEC-2024-0436,RUSTSEC-2025-0134,RUSTSEC-2021-0145,RUSTSEC-2026-0097,RUSTSEC-2026-0194,RUSTSEC-2026-0195,RUSTSEC-2026-0391,RUSTSEC-2026-0398,RUSTSEC-2026-0403,RUSTSEC-2026-0620

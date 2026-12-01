@@ -182,6 +182,7 @@ fn test_state_with_token_owner_activity_available(available: bool) -> Arc<AppSta
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache: cache,
         latest_block_height_cache: height_cache,
@@ -296,6 +297,7 @@ pub(crate) fn test_state_with_clickhouse_url(clickhouse_url: &str) -> Arc<AppSta
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache: cache,
         latest_block_height_cache: height_cache,
@@ -364,6 +366,7 @@ async fn test_state_with_clickhouse_cached_signature_slot(
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache: cache,
         latest_block_height_cache: height_cache,
@@ -424,6 +427,7 @@ fn test_state_with_head_cache(head_cache: Arc<HeadCache>) -> Arc<AppState> {
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache,
         latest_block_height_cache,
@@ -485,6 +489,7 @@ fn test_state_with_head_cache_and_clickhouse_url(
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache,
         latest_block_height_cache,
@@ -553,6 +558,7 @@ async fn test_state_with_head_cache_and_cached_signature_slot(
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache,
         latest_block_height_cache,
@@ -7740,6 +7746,7 @@ fn inflation_reward_serialization_omits_unavailable_commission_bps() {
         post_balance: 2,
         commission: None,
         commission_bps: None,
+        block_reward_amount: None,
     };
     let value = serde_json::to_value(&reward).expect("serialize reward");
     assert!(
@@ -8302,6 +8309,7 @@ async fn get_block_clickhouse_partial_payload_repair() {
 
 mod agave44_statuses;
 mod agave_43;
+mod agave_45;
 
 #[cfg(feature = "grpc-head-cache")]
 mod agave43_cached_encoding;
@@ -8519,6 +8527,95 @@ mod gsfa_race {
             release.send(()).unwrap();
             let error = answer.await.unwrap().unwrap_err();
             assert!(error.to_string().contains("primary down"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_race_counts_one_result_with_the_request_labels() {
+        type Local = std::pin::Pin<Box<dyn Future<Output = Option<DiskGsfaPage>> + Send>>;
+        const RESULTS: [&str; 7] = [
+            "local_served",
+            "local_empty",
+            "local_short",
+            "local_unavailable",
+            "primary_first",
+            "primary_error",
+            "cancelled",
+        ];
+        let ready = |page: Option<DiskGsfaPage>| -> Local { Box::pin(std::future::ready(page)) };
+        let pending = || -> Local { Box::pin(std::future::pending()) };
+        // The primary is polled first: `now` answers before the local page, `late` after it.
+        let now = |result: PrimaryResult| boxed(std::future::ready(result));
+        let late = |result: PrimaryResult| {
+            boxed(async move {
+                tokio::task::yield_now().await;
+                result
+            })
+        };
+        let down = || Err(ProcessingError::database_msg("primary down"));
+        let cases: Vec<(&str, &str, Local, PrimaryGsfaPage)> = vec![
+            (
+                "served",
+                "local_served",
+                ready(Some(page(&[99], false))),
+                late(primary_rows(&[7])),
+            ),
+            (
+                "empty",
+                "local_empty",
+                ready(Some(page(&[], true))),
+                late(primary_rows(&[7])),
+            ),
+            (
+                "short",
+                "local_short",
+                ready(Some(page(&[99], true))),
+                late(primary_rows(&[7])),
+            ),
+            (
+                "none",
+                "local_unavailable",
+                ready(None),
+                late(primary_rows(&[7])),
+            ),
+            ("first", "primary_first", pending(), now(primary_rows(&[7]))),
+            (
+                "down-served",
+                "local_served",
+                ready(Some(page(&[99], false))),
+                now(down()),
+            ),
+            (
+                "down-short",
+                "primary_error",
+                ready(Some(page(&[99], true))),
+                now(down()),
+            ),
+            ("down-late", "primary_error", ready(None), late(down())),
+            (
+                "dropped",
+                "cancelled",
+                pending(),
+                boxed(std::future::pending()),
+            ),
+        ];
+        for (case, result, local, primary) in cases {
+            let endpoint = format!("race-test-{case}");
+            let labels = crate::metrics::RequestHeaderMetricLabels {
+                x_endpoint: Some(endpoint.clone()),
+                ..crate::metrics::RequestHeaderMetricLabels::disabled()
+            };
+            let race =
+                crate::metrics::with_request_metric_labels(labels, race_gsfa_page(local, primary));
+            let answered = tokio::time::timeout(Duration::from_millis(50), race).await;
+            assert_eq!(answered.is_err(), result == "cancelled", "{case}");
+            for counted in RESULTS {
+                assert_eq!(
+                    crate::metrics::disk_cache_gsfa_race_count_for_tests(counted, &endpoint),
+                    u64::from(counted == result),
+                    "{case} race counted as {counted}"
+                );
+            }
         }
     }
 }
