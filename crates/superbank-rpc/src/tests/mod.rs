@@ -182,6 +182,7 @@ fn test_state_with_token_owner_activity_available(available: bool) -> Arc<AppSta
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache: cache,
         latest_block_height_cache: height_cache,
@@ -296,6 +297,7 @@ pub(crate) fn test_state_with_clickhouse_url(clickhouse_url: &str) -> Arc<AppSta
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache: cache,
         latest_block_height_cache: height_cache,
@@ -364,6 +366,7 @@ async fn test_state_with_clickhouse_cached_signature_slot(
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache: cache,
         latest_block_height_cache: height_cache,
@@ -424,6 +427,7 @@ fn test_state_with_head_cache(head_cache: Arc<HeadCache>) -> Arc<AppState> {
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache,
         latest_block_height_cache,
@@ -485,6 +489,7 @@ fn test_state_with_head_cache_and_clickhouse_url(
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache,
         latest_block_height_cache,
@@ -553,6 +558,7 @@ async fn test_state_with_head_cache_and_cached_signature_slot(
         rpc_max_batch_size: 64,
         rpc_batch_concurrency_limit: 8,
         get_inflation_reward_max_addresses: Some(100),
+        block_revenue_sharing_activation_slot: None,
         get_inflation_reward_sem: Some(Arc::new(Semaphore::new(1))),
         latest_slot_cache,
         latest_block_height_cache,
@@ -7740,6 +7746,7 @@ fn inflation_reward_serialization_omits_unavailable_commission_bps() {
         post_balance: 2,
         commission: None,
         commission_bps: None,
+        block_reward_amount: None,
     };
     let value = serde_json::to_value(&reward).expect("serialize reward");
     assert!(
@@ -8302,6 +8309,7 @@ async fn get_block_clickhouse_partial_payload_repair() {
 
 mod agave44_statuses;
 mod agave_43;
+mod agave_45;
 
 #[cfg(feature = "grpc-head-cache")]
 mod agave43_cached_encoding;

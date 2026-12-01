@@ -275,10 +275,15 @@ pub struct BlockMetadataRecord {
 pub struct InflationRewardRecord {
     pub pubkey: [u8; 32],
     pub effective_slot: u64,
+    /// Sum of the absolute lamports of every matching reward entry in the effective slot.
     pub lamports: i64,
     pub post_balance: u64,
     pub commission: Option<u8>,
     pub commission_bps: Option<u16>,
+    /// The block revenue sharing part of `lamports`.
+    pub block_reward_lamports: u64,
+    /// Whether the first matching entry is a stake-account reward type.
+    pub first_is_stake: bool,
 }
 
 #[derive(Debug, Clone)]

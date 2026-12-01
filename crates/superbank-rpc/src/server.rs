@@ -517,6 +517,7 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
         rpc_batch_concurrency_limit: args.rpc_batch_concurrency_limit.max(1),
         get_inflation_reward_max_addresses: (args.get_inflation_reward_max_addresses > 0)
             .then_some(args.get_inflation_reward_max_addresses),
+        block_revenue_sharing_activation_slot: args.block_revenue_sharing_activation_slot,
         get_inflation_reward_sem: (args.get_inflation_reward_max_concurrency > 0).then(|| {
             Arc::new(tokio::sync::Semaphore::new(
                 args.get_inflation_reward_max_concurrency,

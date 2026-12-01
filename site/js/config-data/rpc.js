@@ -276,6 +276,10 @@ export default {
           default: '100',
           text: 'Maximum addresses per request. Zero disables the limit; values above 100 are rejected.',
         }),
+        opt('BLOCK_REVENUE_SHARING_ACTIVATION_SLOT', {
+          type: 'u64',
+          text: 'Slot at which block revenue sharing activated on the served cluster. Unset means not active: blockRewardAmount is null.',
+        }),
         opt('GET_INFLATION_REWARD_MAX_CONCURRENCY', { type: 'usize', default: '20', text: 'Concurrent requests admitted. Zero disables admission control.' }),
         opt('GET_INFLATION_REWARD_QUERY_TIMEOUT_MS', {
           type: 'u64 (ms)',
