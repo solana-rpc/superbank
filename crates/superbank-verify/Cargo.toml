@@ -29,10 +29,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-solana-entry = { version = "=4.4.0-beta.0", features = ["agave-unstable-api"] }
+solana-entry = { version = "=4.5.0-rc.1", features = ["agave-unstable-api"] }
 solana-hash = "4.3.0"
-solana-merkle-tree = "=4.4.0-beta.0"
-solana-message = "5.0.0"
+solana-merkle-tree = "=4.5.0-rc.1"
+solana-message = "6.0.0"
 solana-signature = "3.4.0"
-solana-transaction = { version = "5.0.0", features = ["serde"] }
+solana-transaction = { version = "6.0.0", features = ["serde"] }
 tempfile = "3"

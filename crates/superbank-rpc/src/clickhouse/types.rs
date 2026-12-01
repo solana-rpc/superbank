@@ -3,6 +3,8 @@
  * Copyright 2025-2026 Triton One Limited. All rights reserved.
  */
 
+use std::sync::Arc;
+
 #[derive(Debug, Clone)]
 pub struct QueryTimings {
     pub elapsed_ms: u64,
@@ -196,6 +198,8 @@ pub struct TransactionsForAddressQuery {
     pub resolved_pagination: Option<SignatureSlot>,
     pub slot_filter: Option<NumericFilter<u64>>,
     pub block_time_filter: Option<NumericFilter<i64>>,
+    /// Slots that hold every block `block_time_filter` admits; added as bare `slot` predicates.
+    pub block_time_slot_bounds: Option<NumericFilter<u64>>,
     pub signature_filter: Option<SignatureFilter>,
     pub resolved_signature_filter: Option<ResolvedSignatureFilter>,
     pub status: TransactionStatusFilter,
@@ -271,10 +275,15 @@ pub struct BlockMetadataRecord {
 pub struct InflationRewardRecord {
     pub pubkey: [u8; 32],
     pub effective_slot: u64,
+    /// Sum of the absolute lamports of every matching reward entry in the effective slot.
     pub lamports: i64,
     pub post_balance: u64,
     pub commission: Option<u8>,
     pub commission_bps: Option<u16>,
+    /// The block revenue sharing part of `lamports`.
+    pub block_reward_lamports: u64,
+    /// Whether the first matching entry is a stake-account reward type.
+    pub first_is_stake: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +406,12 @@ pub enum StoredBlockPayload {
         transactions: Vec<StoredAccountsTransactionRecord>,
     },
     Full(StoredBlockRecord),
+    /// Full block whose records stay shared with the head cache; hydration borrows them.
+    #[cfg_attr(not(feature = "grpc-head-cache"), allow(dead_code))]
+    SharedFull {
+        metadata: BlockMetadataRecord,
+        transactions: Vec<Arc<StoredTransactionRecord>>,
+    },
 }
 
 impl StoredBlockPayload {
@@ -406,6 +421,7 @@ impl StoredBlockPayload {
             Self::Signatures { metadata, .. } => metadata,
             Self::Accounts { metadata, .. } => metadata,
             Self::Full(record) => &record.metadata,
+            Self::SharedFull { metadata, .. } => metadata,
         }
     }
 
@@ -415,6 +431,7 @@ impl StoredBlockPayload {
             Self::Signatures { signatures, .. } => Some(signatures.len()),
             Self::Accounts { transactions, .. } => Some(transactions.len()),
             Self::Full(record) => Some(record.transactions.len()),
+            Self::SharedFull { transactions, .. } => Some(transactions.len()),
         }
     }
 }

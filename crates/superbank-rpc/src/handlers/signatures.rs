@@ -111,10 +111,10 @@ pub(crate) async fn handle_get_signature_statuses(
 
     metrics::signature_status_batch_size("input", signatures.len());
 
-    let search_transaction_history = match params.get(1).filter(|value| !value.is_null()) {
+    let config = match params.get(1).filter(|value| !value.is_null()) {
         Some(config_value) => {
             match serde_json::from_value::<GetSignatureStatusesConfig>(config_value.clone()) {
-                Ok(config) => config.search_transaction_history.unwrap_or(false),
+                Ok(config) => config,
                 Err(_) => {
                     route.invalid_params();
                     return Ok(json_rpc_error_response(
@@ -126,8 +126,11 @@ pub(crate) async fn handle_get_signature_statuses(
                 }
             }
         }
-        None => false,
+        None => GetSignatureStatusesConfig::default(),
     };
+    let search_transaction_history = config.search_transaction_history.unwrap_or(false);
+    #[cfg(feature = "grpc-head-cache")]
+    let commitment = config.commitment.unwrap_or(CommitmentLevel::Processed);
 
     let mut inputs: Vec<Option<String>> = Vec::with_capacity(signatures.len());
     let mut unique_valid: Vec<String> = Vec::new();
@@ -151,25 +154,10 @@ pub(crate) async fn handle_get_signature_statuses(
         inputs.push(Some(sig_string));
     }
 
-    let (context_slot, context_source) = match state
-        .resolve_latest_slot_with_source(
-            "get_signature_statuses_context",
-            CommitmentLevel::Finalized,
-        )
-        .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            metrics::backend_error("get_latest_finalized_slot");
-            error!("Failed to fetch latest slot for signature statuses: {}", e);
-            return Ok(json_rpc_internal_error_response(id));
-        }
+    let context_slot = match signature_status_context(&state, &mut route, &id, &config).await {
+        Ok(slot) => slot,
+        Err(response) => return Ok(*response),
     };
-    match context_source {
-        LatestSlotSource::ClickHouse => route.source_clickhouse(),
-        #[cfg(feature = "grpc-head-cache")]
-        LatestSlotSource::HeadCache => route.source_head_cache(),
-    }
 
     // The head's trusted finalized tip before its status lookup bounds what that lookup
     // can have seen (see `head_extends_disk`).
@@ -188,7 +176,7 @@ pub(crate) async fn handle_get_signature_statuses(
                 let Ok(sig) = Signature::from_str(sig_str) else {
                     continue;
                 };
-                if let Some(meta) = cache.get_meta(&sig, CommitmentLevel::Processed) {
+                if let Some(meta) = cache.get_meta(&sig, commitment) {
                     head.insert(
                         sig_str.clone(),
                         (
@@ -199,7 +187,7 @@ pub(crate) async fn handle_get_signature_statuses(
                     );
                 }
             }
-            let ctx = context_slot.max(cache.latest_slot());
+            let ctx = context_slot.max(cache.latest_slot_at_least(commitment));
             (head, ctx)
         } else {
             (HashMap::new(), context_slot)
@@ -402,6 +390,45 @@ pub(crate) async fn handle_get_signature_statuses(
     }
     route.success();
     Ok(resp)
+}
+
+async fn signature_status_context(
+    state: &AppState,
+    route: &mut RouteMetric,
+    id: &Value,
+    config: &GetSignatureStatusesConfig,
+) -> Result<u64, Box<Response>> {
+    let commitment = config.commitment.unwrap_or(CommitmentLevel::Processed);
+    let (context_slot, source) = state
+        .resolve_latest_slot_with_source("get_signature_statuses_context", commitment)
+        .await
+        .map_err(|error| {
+            metrics::backend_error("get_latest_finalized_slot");
+            error!(
+                "Failed to fetch latest slot for signature statuses: {}",
+                error
+            );
+            Box::new(json_rpc_internal_error_response(id.clone()))
+        })?;
+    match source {
+        LatestSlotSource::ClickHouse => route.source_clickhouse(),
+        #[cfg(feature = "grpc-head-cache")]
+        LatestSlotSource::HeadCache => route.source_head_cache(),
+    }
+    if config
+        .min_context_slot
+        .is_some_and(|minimum| context_slot < minimum)
+    {
+        route.rpc_error();
+        return Err(Box::new(json_rpc_error_response(
+            id.clone(),
+            solana_rpc_client_api::custom_error::JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED
+                as i32,
+            "Minimum context slot has not been reached",
+            Some(json!({ "contextSlot": context_slot })),
+        )));
+    }
+    Ok(context_slot)
 }
 
 /// What this request's local read proved absent, for the history absence cache.
@@ -636,7 +663,7 @@ async fn serial_gsfa_page(
 /// complete local page never needed the primary. The losing local read is dropped, which
 /// releases its permit when its response closes. A losing primary read is left to drain
 /// on its own task: dropping a submitted primary read would retain its admission until
-/// the server confirms termination.
+/// the server confirms termination. Each race counts one `disk_cache_gsfa_race` result.
 #[cfg(feature = "disk-cache")]
 pub(crate) async fn race_gsfa_page(
     local: impl std::future::Future<Output = Option<crate::disk_cache::DiskGsfaPage>>,
@@ -650,17 +677,28 @@ pub(crate) async fn race_gsfa_page(
     let local = std::pin::pin!(local);
     // Poll the primary first so its request is sent before the local page's
     // synchronous candidate filtering runs.
+    let mut race = metrics::GsfaRace::start();
     match select(primary, local).await {
-        Either::Left((Ok((records, timings)), _)) => Ok((records, timings, None)),
+        Either::Left((Ok((records, timings)), _)) => {
+            race.finish("primary_first");
+            Ok((records, timings, None))
+        }
         Either::Left((Err(err), local)) => match local.await {
-            Some(page) if !page.reached_floor => Ok((
-                Vec::new(),
-                crate::clickhouse::QueryTimings::zero(),
-                Some(page),
-            )),
-            _ => Err(err),
+            Some(page) if !page.reached_floor => {
+                race.finish("local_served");
+                Ok((
+                    Vec::new(),
+                    crate::clickhouse::QueryTimings::zero(),
+                    Some(page),
+                ))
+            }
+            _ => {
+                race.finish("primary_error");
+                Err(err)
+            }
         },
         Either::Right((Some(page), primary)) if !page.reached_floor => {
+            race.finish("local_served");
             let inherited_admission = crate::clickhouse::read_query::admission::current();
             tokio::spawn(crate::clickhouse::read_query::admission::scope_with(
                 inherited_admission,
@@ -674,9 +712,27 @@ pub(crate) async fn race_gsfa_page(
                 Some(page),
             ))
         }
-        Either::Right((_, primary)) => primary
-            .await
-            .map(|(records, timings)| (records, timings, None)),
+        Either::Right((page, primary)) => {
+            let result = local_race_result(page.as_ref());
+            let primary = primary.await;
+            race.finish(if primary.is_ok() {
+                result
+            } else {
+                "primary_error"
+            });
+            primary.map(|(records, timings)| (records, timings, None))
+        }
+    }
+}
+
+/// The race result for a local page that cannot answer alone: short at the coverage floor
+/// (with or without rows), or none (not ready, busy, timeout, probe budget, error, tip gap).
+#[cfg(feature = "disk-cache")]
+fn local_race_result(page: Option<&crate::disk_cache::DiskGsfaPage>) -> &'static str {
+    match page {
+        None => "local_unavailable",
+        Some(page) if page.records.is_empty() => "local_empty",
+        Some(_) => "local_short",
     }
 }
 
@@ -827,10 +883,8 @@ fn watermark_provable(
     false
 }
 
-/// A no-cursor page for an address with an empty-address watermark: the local page serves
-/// when it is complete, or when it covers `(watermark, local tip]` and the head cache proves
-/// everything above the local tip. Otherwise the primary serves alone, since the local page is
-/// already known to be short.
+/// A no-cursor page for an address with an empty-address watermark: the local page over
+/// `(watermark, local tip]` serves when full or proven to the watermark, else the primary.
 #[cfg(all(feature = "grpc-head-cache", feature = "disk-cache"))]
 #[allow(clippy::too_many_arguments)]
 async fn watermark_gsfa_page(
@@ -851,26 +905,33 @@ async fn watermark_gsfa_page(
 )> {
     use crate::disk_cache::gsfa_watermark::local_page_reaches_watermark;
     let local = disk
-        .signatures_for_address_until(address_pubkey, None, None, limit as usize, deadline)
+        .signatures_for_address_until(
+            address_pubkey,
+            None,
+            Some(SlotBoundary::Slot(watermark)),
+            limit as usize,
+            deadline,
+        )
         .await;
+    // The read stops at the watermark, so the page length decides: `reached_floor` is set
+    // only when the coverage floor sits above the watermark.
     let outcome = match &local {
-        Some(page) if !page.reached_floor => "complete",
-        Some(page)
-            if local_page_reaches_watermark(page.floor, watermark)
-                && head_proves_above(cache, page.tip, commitment) =>
-        {
-            "hit"
-        }
+        Some(page) if page.records.len() >= limit as usize => "complete",
         Some(page) if !local_page_reaches_watermark(page.floor, watermark) => "floor_gap",
+        Some(page) if head_proves_above(cache, page.tip, commitment) => "hit",
         Some(_) => "head_unproven",
         None => "local_unavailable",
     };
     metrics::disk_cache_read("gsfa_empty_watermark", outcome);
     match local {
+        // A hit ends short at the watermark, so the route credits the tier that gave rows.
         Some(page) if outcome == "complete" || outcome == "hit" => Ok((
             Vec::new(),
             crate::clickhouse::QueryTimings::zero(),
-            Some(page),
+            Some(crate::disk_cache::DiskGsfaPage {
+                reached_floor: outcome == "hit",
+                ..page
+            }),
         )),
         _ => {
             route.source_clickhouse();

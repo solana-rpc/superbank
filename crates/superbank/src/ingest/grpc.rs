@@ -2293,8 +2293,14 @@ fn convert_return_data(
     ))
 }
 
+/// Wire value of `BlockRevenueSharing`, which the pinned Yellowstone enum does not name.
+const REWARD_TYPE_BLOCK_REVENUE_SHARING: i32 = 7;
+
 fn reward_type_to_string(value: i32) -> Option<String> {
     use yellowstone_grpc_proto::prelude::RewardType;
+    if value == REWARD_TYPE_BLOCK_REVENUE_SHARING {
+        return Some("BlockRevenueSharing".to_owned());
+    }
     let reward_type = RewardType::try_from(value).ok()?;
     (reward_type != RewardType::Unspecified).then(|| reward_type.as_str_name().to_owned())
 }
@@ -2441,13 +2447,14 @@ mod tests {
             (4, "Voting"),
             (5, "DeactivatedStake"),
             (6, "VATDebit"),
+            (7, "BlockRevenueSharing"),
         ] {
             assert_eq!(
                 super::reward_type_to_string(wire).as_deref(),
                 Some(expected)
             );
         }
-        for wire in [i32::MIN, -1, 0, 7, i32::MAX] {
+        for wire in [i32::MIN, -1, 0, 8, i32::MAX] {
             assert_eq!(super::reward_type_to_string(wire), None);
         }
     }
@@ -2892,6 +2899,42 @@ mod tests {
         assert_eq!(row.meta_reward_type, vec![Some("VATDebit".to_owned())]);
         assert_eq!(row.meta_reward_lamports, vec![-10]);
         assert_eq!(row.meta_reward_post_balance, vec![90]);
+    }
+
+    #[test]
+    fn agave44_deep_cpi_survives_yellowstone_wire_and_mapping() {
+        use prost::Message as _;
+        use yellowstone_grpc_proto::prelude::{InnerInstruction, InnerInstructions};
+
+        let mut tx = build_test_transaction_info(None);
+        let heights = vec![
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(7),
+            Some(8),
+            None,
+        ];
+        let meta = tx.meta.as_mut().unwrap();
+        meta.inner_instructions_none = false;
+        meta.inner_instructions = vec![InnerInstructions {
+            index: 0,
+            instructions: heights
+                .iter()
+                .map(|&stack_height| InnerInstruction {
+                    program_id_index: 1,
+                    accounts: vec![0],
+                    data: vec![7],
+                    stack_height,
+                })
+                .collect(),
+        }];
+        let bytes = tx.encode_to_vec();
+        let decoded = SubscribeUpdateTransactionInfo::decode(bytes.as_slice()).unwrap();
+        let row = map_transaction(42, None, &decoded).unwrap();
+        assert_eq!(row.meta_inner_instructions_stack_height, vec![heights]);
     }
 
     #[test]

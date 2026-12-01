@@ -70,8 +70,17 @@ enum InflationRewardSelection {
     StakeOnly,
 }
 
-/// Lowercased stored Staking and DeactivatedStake spellings: proto names and Display names.
-const INFLATION_STAKE_REWARD_TYPES: &[&str] = &["staking", "deactivatedstake", "deactivated-stake"];
+/// Lowercased stored spellings of the block revenue sharing type: proto name and Display name.
+const INFLATION_BLOCK_REVENUE_REWARD_TYPES: &[&str] =
+    &["blockrevenuesharing", "block-revenue-sharing"];
+/// Lowercased stored spellings of every stake-account reward type: proto names and Display names.
+const INFLATION_STAKE_REWARD_TYPES: &[&str] = &[
+    "staking",
+    "deactivatedstake",
+    "deactivated-stake",
+    "blockrevenuesharing",
+    "block-revenue-sharing",
+];
 const INFLATION_VOTE_REWARD_TYPES: &[&str] = &["voting"];
 
 impl InflationRewardSelection {
@@ -87,14 +96,17 @@ impl InflationRewardSelection {
     }
 
     fn sql_predicate(self) -> String {
-        let literals = self
-            .stored_reward_types()
-            .iter()
-            .map(|reward_type| format!("'{reward_type}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("lowerUTF8(ifNull(reward.4, '')) IN ({literals})")
+        reward_type_sql_predicate(&self.stored_reward_types())
     }
+}
+
+fn reward_type_sql_predicate(stored_reward_types: &[&str]) -> String {
+    let literals = stored_reward_types
+        .iter()
+        .map(|reward_type| format!("'{reward_type}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("lowerUTF8(ifNull(reward.4, '')) IN ({literals})")
 }
 
 #[derive(Deserialize, clickhouse::Row)]
@@ -139,6 +151,23 @@ struct InflationRewardRow {
     post_balance: u64,
     commission: Option<u8>,
     commission_bps: Option<u16>,
+    block_reward_lamports: u64,
+    first_is_stake: bool,
+}
+
+impl From<InflationRewardRow> for InflationRewardRecord {
+    fn from(row: InflationRewardRow) -> Self {
+        Self {
+            pubkey: row.pubkey.0,
+            effective_slot: row.effective_slot,
+            lamports: row.lamports,
+            post_balance: row.post_balance,
+            commission: row.commission,
+            commission_bps: row.commission_bps,
+            block_reward_lamports: row.block_reward_lamports,
+            first_is_stake: row.first_is_stake,
+        }
+    }
 }
 
 fn build_inflation_boundary_query(
@@ -342,7 +371,7 @@ fn build_inflation_rewards_query(
         addresses,
         slots,
         &selection.sql_predicate(),
-        "pubkey",
+        InflationRewardGrouping::LatestSlot,
         settings_clause,
     )
 }
@@ -370,9 +399,18 @@ fn build_inflation_folded_rewards_query(
         addresses,
         &slots,
         &predicate,
-        "pubkey, slot",
+        InflationRewardGrouping::PerSlot,
         settings_clause,
     )
+}
+
+/// How the rewards query collapses its per-`(pubkey, slot)` rows.
+#[derive(Clone, Copy)]
+enum InflationRewardGrouping {
+    /// One row per `(pubkey, slot)`.
+    PerSlot,
+    /// One row per pubkey, taken from its highest selected slot.
+    LatestSlot,
 }
 
 fn build_inflation_rewards_query_with(
@@ -380,7 +418,7 @@ fn build_inflation_rewards_query_with(
     addresses: &[[u8; 32]],
     slots: &[u64],
     reward_type_predicate: &str,
-    group_by: &str,
+    grouping: InflationRewardGrouping,
     settings_clause: &str,
 ) -> String {
     let address_literals = addresses
@@ -399,19 +437,16 @@ fn build_inflation_rewards_query_with(
         .collect::<Vec<_>>()
         .join(", ");
 
-    format!(
-        "WITH [{address_literals}] AS target_pubkeys
-         SELECT
-            pubkey,
-            tupleElement(latest, 1) AS effective_slot,
-            tupleElement(latest, 2) AS lamports,
-            tupleElement(latest, 3) AS post_balance,
-            tupleElement(latest, 4) AS commission,
-            tupleElement(latest, 5) AS commission_bps
-         FROM (
-            SELECT
+    let stake_predicate = reward_type_sql_predicate(INFLATION_STAKE_REWARD_TYPES);
+    let block_revenue_predicate = reward_type_sql_predicate(INFLATION_BLOCK_REVENUE_REWARD_TYPES);
+    // One row per (pubkey, slot): amounts are summed, the rest comes from the first entry.
+    let per_slot = format!(
+        "SELECT
                 reward.1 AS pubkey,
-                argMax(tuple(slot, reward.2, reward.3, reward.5, reward.6), slot) AS latest
+                slot,
+                toInt64(sum(abs(reward.2))) AS lamports,
+                sumIf(abs(reward.2), {block_revenue_predicate}) AS block_reward_lamports,
+                argMin(tuple(reward.3, reward.5, reward.6, {stake_predicate}), reward.7) AS first
             FROM (
                 SELECT
                     slot,
@@ -428,6 +463,7 @@ fn build_inflation_rewards_query_with(
                 FROM {table}
                 PREWHERE slot IN ({slot_literals})
                 WHERE rewards_present = 1 AND hasAny(rewards_pubkey, target_pubkeys)
+                LIMIT 1 BY slot
             ) AS selected_blocks
             ARRAY JOIN arrayZip(
                 rewards_pubkey,
@@ -435,10 +471,45 @@ fn build_inflation_rewards_query_with(
                 rewards_post_balance,
                 rewards_type,
                 rewards_commission,
-                rewards_commission_bps
+                rewards_commission_bps,
+                arrayEnumerate(rewards_pubkey)
             ) AS reward
             WHERE has(target_pubkeys, reward.1) AND {reward_type_predicate}
-            GROUP BY {group_by}
+            GROUP BY pubkey, slot"
+    );
+    let latest = match grouping {
+        InflationRewardGrouping::PerSlot => {
+            "tuple(slot, lamports, block_reward_lamports, first) AS latest".to_string()
+        }
+        InflationRewardGrouping::LatestSlot => {
+            "argMax(tuple(slot, lamports, block_reward_lamports, first), slot) AS latest"
+                .to_string()
+        }
+    };
+    let outer_group_by = match grouping {
+        InflationRewardGrouping::PerSlot => "",
+        InflationRewardGrouping::LatestSlot => "GROUP BY pubkey",
+    };
+
+    format!(
+        "WITH [{address_literals}] AS target_pubkeys
+         SELECT
+            pubkey,
+            tupleElement(latest, 1) AS effective_slot,
+            tupleElement(latest, 2) AS lamports,
+            tupleElement(tupleElement(latest, 4), 1) AS post_balance,
+            tupleElement(tupleElement(latest, 4), 2) AS commission,
+            tupleElement(tupleElement(latest, 4), 3) AS commission_bps,
+            tupleElement(latest, 3) AS block_reward_lamports,
+            tupleElement(tupleElement(latest, 4), 4) AS first_is_stake
+         FROM (
+            SELECT
+                pubkey,
+                {latest}
+            FROM (
+            {per_slot}
+            )
+            {outer_group_by}
          )
          {settings_clause}"
     )
@@ -758,15 +829,50 @@ fn validate_inflation_partition_samples(
     Ok(())
 }
 
+async fn recover_inflation_parent_blockhash(
+    primary: &ClickHouseClient,
+    boundary_slot: u64,
+    parent_slot: u64,
+    settings_clause: &str,
+    timings: &mut QueryTimings,
+) -> ProcessingResult<[u8; 32]> {
+    let parent_epoch = parent_slot / SLOT_SHARD_DIVISOR;
+    let query = format!(
+        "SELECT blockhash, block_height
+         FROM {table}
+         PREWHERE intDiv(slot, {slot_shard_divisor}) = {parent_epoch} AND slot = {parent_slot}
+         LIMIT 1
+         {settings_clause}",
+        table = primary.blocks_metadata_table,
+        slot_shard_divisor = SLOT_SHARD_DIVISOR,
+    );
+    let (parent, parent_timings) = fetch_blockhash_height_row(
+        &primary.client,
+        &primary
+            .read_endpoint
+            .with_timeout(primary.inflation_reward_limits.query_timeout),
+        &query,
+    )
+    .await?;
+    timings.add(parent_timings);
+    let parent = parent.filter(|parent| parent.blockhash.0 != [0; 32]).ok_or_else(|| {
+        ProcessingError::database_msg(format!(
+            "inflation boundary slot {boundary_slot} has no parent blockhash and parent slot {parent_slot} has no usable blockhash"
+        ))
+    })?;
+    Ok(parent.blockhash.0)
+}
+
 /// Derives the partition count of a boundary that declares none. Returns `None` when the boundary
 /// holds stake rewards, or when the next block is stored and no stake rewards follow the boundary.
 #[allow(clippy::too_many_arguments)]
 async fn derive_inflation_partition_count(
+    primary: &ClickHouseClient,
     query_client: &clickhouse::Client,
     read_endpoint: &ReadEndpoint,
     table: &str,
     settings_clause: &str,
-    boundary: &InflationBoundaryRow,
+    boundary: &mut InflationBoundaryRow,
     boundary_block_height: u64,
     end_slot_exclusive: u64,
     timings: &mut QueryTimings,
@@ -873,6 +979,16 @@ async fn derive_inflation_partition_count(
         return Ok(Err("derived partition run is empty".to_string()));
     };
 
+    if boundary.parent_blockhash.0 == [0; 32] {
+        boundary.parent_blockhash.0 = recover_inflation_parent_blockhash(
+            primary,
+            boundary.slot,
+            boundary.parent_slot,
+            settings_clause,
+            timings,
+        )
+        .await?;
+    }
     let sample_query =
         build_inflation_partition_sample_query(table, first_slot, last_slot, settings_clause);
     let sample_started = Instant::now();
@@ -1914,8 +2030,9 @@ impl ClickHouseClient {
             };
         let execute = async {
             let mut timings = QueryTimings::zero();
+            let mut boundary_parent_slot = None;
 
-            let boundary = if let Some(cached) = &cached_epoch {
+            let mut boundary = if let Some(cached) = &cached_epoch {
                 cached.boundary.clone()
             } else {
                 let boundary_query = build_inflation_boundary_query(
@@ -1948,7 +2065,7 @@ impl ClickHouseClient {
                     rows_returned: u64::from(boundary.is_some()),
                 });
 
-                let Some(boundary) = boundary else {
+                let Some(mut boundary) = boundary else {
                     crate::metrics::inflation_reward_lookup("unknown", "boundary_missing");
                     return Ok(InflationRewardLookup::unavailable(
                         InflationRewardLookupOutcome::BoundaryUnavailable { slot: start_slot },
@@ -1962,6 +2079,7 @@ impl ClickHouseClient {
                         boundary.slot
                     )));
                 }
+                boundary_parent_slot = Some(boundary.parent_slot);
 
                 let num_partitions = match boundary.rewards_num_partitions {
                     Some(num_partitions) => {
@@ -1986,11 +2104,12 @@ impl ClickHouseClient {
                     None => match boundary.block_height {
                         Some(boundary_block_height) => {
                             let derived = derive_inflation_partition_count(
+                                self,
                                 &query_client,
                                 &read_endpoint,
                                 &blocks_metadata_table,
                                 &settings_clause,
-                                &boundary,
+                                &mut boundary,
                                 boundary_block_height,
                                 end_slot_exclusive,
                                 &mut timings,
@@ -2028,9 +2147,11 @@ impl ClickHouseClient {
                     block_height: boundary.block_height,
                     num_partitions,
                 };
-                // A partitioned boundary without a block height cannot serve partition lookups and
-                // may be repaired on the primary, so only fully usable boundaries are cached.
-                if boundary.num_partitions.is_none() || boundary.block_height.is_some() {
+                // Partition routing needs both a block height and a usable parent hash.
+                // Keep incomplete metadata out of the cache so later reads can observe repairs.
+                if boundary.num_partitions.is_none()
+                    || (boundary.block_height.is_some() && boundary.parent_blockhash != [0; 32])
+                {
                     self.inflation_epoch_cache
                         .insert_boundary(epoch_cache_key, boundary.clone())
                         .await;
@@ -2117,14 +2238,7 @@ impl ClickHouseClient {
                     let Some(row) = next else {
                         break;
                     };
-                    rows.push(InflationRewardRecord {
-                        pubkey: row.pubkey.0,
-                        effective_slot: row.effective_slot,
-                        lamports: row.lamports,
-                        post_balance: row.post_balance,
-                        commission: row.commission,
-                        commission_bps: row.commission_bps,
-                    });
+                    rows.push(InflationRewardRecord::from(row));
                 }
                 let rows_returned = rows.len() as u64;
                 timings.add(QueryTimings {
@@ -2207,17 +2321,7 @@ impl ClickHouseClient {
                         row.effective_slot, boundary.slot
                     )));
                 }
-                let previous = rewards_by_pubkey.insert(
-                    pubkey,
-                    InflationRewardRecord {
-                        pubkey,
-                        effective_slot: row.effective_slot,
-                        lamports: row.lamports,
-                        post_balance: row.post_balance,
-                        commission: row.commission,
-                        commission_bps: row.commission_bps,
-                    },
-                );
+                let previous = rewards_by_pubkey.insert(pubkey, InflationRewardRecord::from(row));
                 if previous.is_some() {
                     return Err(ProcessingError::database_msg(
                         "boundary reward query returned a duplicate address".to_string(),
@@ -2300,6 +2404,26 @@ impl ClickHouseClient {
                     &boundary,
                     boundary.slot,
                 ));
+            }
+
+            if boundary.parent_blockhash == [0; 32] {
+                let parent_slot = boundary_parent_slot.ok_or_else(|| {
+                    ProcessingError::database_msg(format!(
+                        "inflation boundary slot {} has no parent slot for blockhash recovery",
+                        boundary.slot
+                    ))
+                })?;
+                boundary.parent_blockhash = recover_inflation_parent_blockhash(
+                    self,
+                    boundary.slot,
+                    parent_slot,
+                    &settings_clause,
+                    &mut timings,
+                )
+                .await?;
+                self.inflation_epoch_cache
+                    .insert_boundary(epoch_cache_key, boundary.clone())
+                    .await;
             }
 
             let partition_plan = plan_inflation_reward_partitions(
@@ -2565,17 +2689,7 @@ impl ClickHouseClient {
                         row.effective_slot, expected_slot
                     )));
                 }
-                let previous = rewards_by_pubkey.insert(
-                    pubkey,
-                    InflationRewardRecord {
-                        pubkey,
-                        effective_slot: row.effective_slot,
-                        lamports: row.lamports,
-                        post_balance: row.post_balance,
-                        commission: row.commission,
-                        commission_bps: row.commission_bps,
-                    },
-                );
+                let previous = rewards_by_pubkey.insert(pubkey, InflationRewardRecord::from(row));
                 if previous.is_some() {
                     return Err(ProcessingError::database_msg(
                         "partition reward query returned a duplicate address".to_string(),
@@ -3581,6 +3695,86 @@ mod tests {
     };
     use crate::hydration::parse_reward_type;
 
+    #[tokio::test]
+    async fn inflation_parent_hash_recovery_uses_the_primary_in_shard_direct_mode() {
+        use super::super::sharding::{RoutingScope, ShardTarget, ShardTopology};
+        use clickhouse::test::{Mock, handlers};
+        use serde::Serialize;
+        use serde_big_array::Array;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize},
+        };
+
+        #[derive(Serialize, clickhouse::Row)]
+        struct Discovery {
+            node: String,
+            expected: u64,
+            coordinator: u8,
+        }
+        #[derive(Serialize, clickhouse::Row)]
+        struct Probe {
+            node: String,
+            active_id: String,
+        }
+        #[derive(Serialize, clickhouse::Row)]
+        struct ParentBlock {
+            blockhash: Array<u8, 32>,
+            block_height: Option<u64>,
+        }
+
+        let primary_mock = Mock::new();
+        let payout_shard_mock = Mock::new();
+        let mut state = crate::tests::test_state_with_clickhouse_url(primary_mock.url());
+        let primary = &mut Arc::get_mut(&mut state).unwrap().clickhouse;
+        primary_mock.add(handlers::provide([Discovery {
+            node: "parent-fixture".into(),
+            expected: 1,
+            coordinator: 1,
+        }]));
+        primary_mock.add(handlers::provide([Probe {
+            node: "parent-fixture".into(),
+            active_id: String::new(),
+        }]));
+        primary.initialize_read_cancellation().await.unwrap();
+        primary.routing_policy.scope = RoutingScope::ShardDirect;
+        primary.blocks_metadata_local_table = Some("default.blocks_metadata_local".into());
+        primary.shard_topology = Some(Arc::new(ShardTopology {
+            total_weight: 1,
+            replicas: vec![vec![ShardTarget {
+                shard_num: 1,
+                tcp_pool: Arc::new(clickhouse_rs::Pool::new("tcp://127.0.0.1:9000")),
+                http_client: primary.client.clone().with_url(payout_shard_mock.url()),
+                read_endpoint: primary.read_endpoint.clone(),
+                host: "payout-shard".into(),
+                tcp_port: 9000,
+            }]],
+            active_replicas: vec![Arc::new(AtomicUsize::new(0))],
+            replica_health: vec![vec![Arc::new(AtomicBool::new(true))]],
+            weights: vec![1],
+            allow_query_settings: primary.allow_query_settings,
+            query_cache: primary.query_cache.clone(),
+            query_timeout: primary.query_timeout,
+        }));
+        primary_mock.add(handlers::provide([ParentBlock {
+            blockhash: Array([7; 32]),
+            block_height: Some(1_000),
+        }]));
+        let mut timings = super::QueryTimings::zero();
+        let settings = primary.inflation_reward_settings_clause("get_inflation_rewards_for_epoch");
+        let parent_hash = super::recover_inflation_parent_blockhash(
+            primary,
+            19_008_002,
+            19_007_998,
+            &settings,
+            &mut timings,
+        )
+        .await
+        .unwrap();
+        assert_eq!(parent_hash, [7; 32]);
+        assert_eq!(timings.rows_returned, 1);
+    }
+
     #[test]
     fn shard_indices_for_slot_range_returns_single_shard_for_single_bucket() {
         let shards = shard_indices_for_slot_range(10, 100, |bucket| (bucket % 4) as usize);
@@ -3782,7 +3976,7 @@ mod tests {
 
         assert!(query.contains("PREWHERE slot IN (121392000, 121392003, 121392017)"));
         assert!(query.contains(
-            "((slot = 121392000 AND lowerUTF8(ifNull(reward.4, '')) IN ('voting')) OR (slot != 121392000 AND lowerUTF8(ifNull(reward.4, '')) IN ('staking', 'deactivatedstake', 'deactivated-stake')))"
+            "((slot = 121392000 AND lowerUTF8(ifNull(reward.4, '')) IN ('voting')) OR (slot != 121392000 AND lowerUTF8(ifNull(reward.4, '')) IN ('staking', 'deactivatedstake', 'deactivated-stake', 'blockrevenuesharing', 'block-revenue-sharing')))"
         ));
         assert!(query.contains("GROUP BY pubkey, slot"));
         assert!(query.contains("tupleElement(latest, 1) AS effective_slot"));
@@ -3795,8 +3989,12 @@ mod tests {
             InflationRewardSelection::VoteOnly,
             "",
         );
+        assert!(
+            sequential
+                .contains("argMax(tuple(slot, lamports, block_reward_lamports, first), slot)")
+        );
         assert!(sequential.contains("GROUP BY pubkey\n"));
-        assert!(!sequential.contains("GROUP BY pubkey, slot"));
+        assert!(!query.contains("argMax("));
     }
 
     fn folded_record(pubkey: u8, slot: u64, lamports: i64) -> InflationRewardRecord {
@@ -3807,6 +4005,8 @@ mod tests {
             post_balance: 1_000,
             commission: None,
             commission_bps: None,
+            block_reward_lamports: 0,
+            first_is_stake: true,
         }
     }
 
@@ -3935,20 +4135,25 @@ mod tests {
         assert!(query.contains("ARRAY JOIN arrayZip"));
         assert!(query.contains("AS rewards_commission_bps"));
         assert!(query.contains("CAST(NULL, 'Nullable(UInt16)')"));
-        assert!(query.contains("tupleElement(latest, 5) AS commission_bps"));
+        assert!(query.contains("tupleElement(tupleElement(latest, 4), 3) AS commission_bps"));
+        assert!(query.contains("LIMIT 1 BY slot"));
+        assert!(query.contains("arrayEnumerate(rewards_pubkey)"));
         assert!(query.contains(
-            "lowerUTF8(ifNull(reward.4, '')) IN ('staking', 'deactivatedstake', 'deactivated-stake')"
+            "lowerUTF8(ifNull(reward.4, '')) IN ('staking', 'deactivatedstake', 'deactivated-stake', 'blockrevenuesharing', 'block-revenue-sharing')"
         ));
         assert!(query.contains("max_threads=2"));
         assert!(query.contains("max_memory_usage=536870912"));
     }
 
-    /// Agave v4.4 `get_inflation_reward` reward-type filters (rpc/src/rpc.rs).
+    /// Agave v4.5 `get_inflation_reward` reward-type filters (rpc/src/rpc.rs).
     fn agave_returns(selection: InflationRewardSelection, reward_type: RewardType) -> bool {
         let (vote, stake) = match reward_type {
             RewardType::Voting => (true, false),
-            RewardType::Staking | RewardType::DeactivatedStake => (false, true),
+            RewardType::Staking
+            | RewardType::DeactivatedStake
+            | RewardType::BlockRevenueSharing => (false, true),
             RewardType::Fee | RewardType::Rent | RewardType::VATDebit => (false, false),
+            other => panic!("reward type {other:?} has no getInflationReward rule"),
         };
         match selection {
             InflationRewardSelection::VoteOnly => vote,
@@ -3973,15 +4178,10 @@ mod tests {
             "deactivated-stake",
             "VATDebit",
             "validator-admission-ticket-debit",
+            "BlockRevenueSharing",
+            "block-revenue-sharing",
         ];
-        for variant in [
-            RewardType::Fee,
-            RewardType::Rent,
-            RewardType::Staking,
-            RewardType::Voting,
-            RewardType::DeactivatedStake,
-            RewardType::VATDebit,
-        ] {
+        for variant in RewardType::VARIANTS {
             assert!(
                 spellings.contains(&variant.to_string().as_str()),
                 "{variant}"
@@ -4014,11 +4214,11 @@ mod tests {
     fn inflation_reward_predicates_select_deactivated_stake_but_never_vat() {
         assert_eq!(
             InflationRewardSelection::StakeOnly.sql_predicate(),
-            "lowerUTF8(ifNull(reward.4, '')) IN ('staking', 'deactivatedstake', 'deactivated-stake')"
+            "lowerUTF8(ifNull(reward.4, '')) IN ('staking', 'deactivatedstake', 'deactivated-stake', 'blockrevenuesharing', 'block-revenue-sharing')"
         );
         assert_eq!(
             InflationRewardSelection::VoteAndStake.sql_predicate(),
-            "lowerUTF8(ifNull(reward.4, '')) IN ('staking', 'deactivatedstake', 'deactivated-stake', 'voting')"
+            "lowerUTF8(ifNull(reward.4, '')) IN ('staking', 'deactivatedstake', 'deactivated-stake', 'blockrevenuesharing', 'block-revenue-sharing', 'voting')"
         );
         assert_eq!(
             InflationRewardSelection::VoteOnly.sql_predicate(),
