@@ -8347,9 +8347,9 @@ dependencies = [
 
 [[package]]
 name = "yellowstone-fumarole-client"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ecb58e7578c66c639035515f50ad5110c4463064d2675ed06b3ab2f17cfca03b"
+checksum = "9ac2690cb292fa6ebb3d28f7cdc418beb730976119b0add41c1aa081b04f6250"
 dependencies = [
  "async-trait",
  "bytesize 2.3.1",
@@ -8366,7 +8366,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "serde_yaml",
  "solana-clock 4.0.0",
  "thiserror 2.0.21",
  "tokio",
