@@ -6889,6 +6889,7 @@ dependencies = [
  "kubert-prometheus-process",
  "moka",
  "once_cell",
+ "pprof2",
  "prometheus-client",
  "prometheus-client-derive-encode",
  "prost 0.14.4",
