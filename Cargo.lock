@@ -6866,6 +6866,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "superbank-e2e"
+version = "0.8.1"
+dependencies = [
+ "axum",
+ "chrono",
+ "clap",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "yellowstone-grpc-client",
+ "yellowstone-grpc-proto",
+]
+
+[[package]]
 name = "superbank-rpc"
 version = "0.8.1"
 dependencies = [
