@@ -6814,7 +6814,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "superbank"
-version = "0.8.1"
+version = "0.8.1-solparq.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -6867,7 +6867,7 @@ dependencies = [
 
 [[package]]
 name = "superbank-rpc"
-version = "0.8.1"
+version = "0.8.1-solparq.7"
 dependencies = [
  "async-stream",
  "axum",
@@ -6945,7 +6945,7 @@ dependencies = [
 
 [[package]]
 name = "superbank-solparq"
-version = "0.8.1"
+version = "0.8.1-solparq.7"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -6964,6 +6964,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "superbank-verify",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -6977,7 +6978,7 @@ dependencies = [
 
 [[package]]
 name = "superbank-verify"
-version = "0.8.1"
+version = "0.8.1-solparq.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -7010,7 +7011,7 @@ dependencies = [
 
 [[package]]
 name = "superbank-workspace"
-version = "0.8.1"
+version = "0.8.1-solparq.7"
 
 [[package]]
 name = "symbolic-common"
