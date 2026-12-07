@@ -993,7 +993,9 @@ impl DiskCache {
             );
             let mut client = self.scoped_client(&self.query_client(), newest, read);
             client.set_cache_partitions(&by_partition.keys().copied().collect::<Vec<_>>());
-            let (records, _) = client.get_signature_statuses(&pending).await?;
+            let (records, _) = client
+                .get_signature_statuses_with_partition_candidates(&pending, Some(&by_partition))
+                .await?;
             self.record_statuses(records, found);
             return Ok(());
         }
