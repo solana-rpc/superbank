@@ -4,6 +4,7 @@
  */
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use ch_cityhash102::cityhash64;
@@ -14,7 +15,9 @@ use crate::processing::{ProcessingError, ProcessingResult};
 
 use super::QueryFreshnessClass;
 use super::cache::{CacheStart, SignatureBytes};
-use super::client::{ClickHouseClient, execute_shard_tcp_query_block, split_table_reference};
+use super::client::{
+    ClickHouseClient, execute_shard_tcp_query_block, partition_id_filter, split_table_reference,
+};
 use super::owner_shard::{
     LayoutVerdict, OwnerShardSource, check_owner_shard_layout, owner_shard_status_filter,
     same_cluster_layout, signature_literal, signatures_storage, with_owner_shard_settings,
@@ -527,9 +530,17 @@ impl ClickHouseClient {
         .await
     }
 
-    pub async fn get_signature_statuses(
+    pub fn get_signature_statuses(
         &self,
         signatures: &[String],
+    ) -> impl Future<Output = ProcessingResult<(Vec<SignatureStatusRecord>, QueryTimings)>> {
+        self.get_signature_statuses_with_partition_candidates(signatures, None)
+    }
+
+    pub(crate) async fn get_signature_statuses_with_partition_candidates(
+        &self,
+        signatures: &[String],
+        by_partition: Option<&BTreeMap<u64, Vec<String>>>,
     ) -> ProcessingResult<(Vec<SignatureStatusRecord>, QueryTimings)> {
         let deadline = tokio::time::Instant::now() + self.query_timeout;
         self.with_operation_timeout("get_signature_statuses", async {
@@ -579,7 +590,10 @@ impl ClickHouseClient {
                 }
             }
 
-            let signature_filter = self.signature_status_filter(signatures)?;
+            let signature_filter = match by_partition {
+                Some(candidates) => self.signature_status_partition_filter(candidates)?,
+                None => self.signature_status_filter(signatures)?,
+            };
             let signature_statuses_table = self.signature_lookup_source();
             let query = format!(
                 "SELECT
@@ -692,10 +706,43 @@ impl ClickHouseClient {
         Ok((query, query_id, cleanup))
     }
 
-    fn signature_status_filter(&self, signatures: &[String]) -> ProcessingResult<String> {
+    fn signature_status_partition_filter(
+        &self,
+        by_partition: &BTreeMap<u64, Vec<String>>,
+    ) -> ProcessingResult<String> {
+        let mut partitions_by_signature: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+        for (&partition, signatures) in by_partition {
+            for signature in signatures {
+                let partitions = partitions_by_signature.entry(signature).or_default();
+                if partitions.last() != Some(&partition) {
+                    partitions.push(partition);
+                }
+            }
+        }
+
+        let mut by_candidates: BTreeMap<Vec<u64>, Vec<&str>> = BTreeMap::new();
+        for (signature, partitions) in partitions_by_signature {
+            by_candidates.entry(partitions).or_default().push(signature);
+        }
+
+        // Scope each group before argMax so a row in another group's partition cannot mask it.
+        let mut clauses = Vec::with_capacity(by_candidates.len());
+        for (partitions, signatures) in by_candidates {
+            let signature_filter = self.signature_status_filter(&signatures)?;
+            if partitions.len() == by_partition.len() {
+                clauses.push(format!("({signature_filter})"));
+            } else {
+                let partition_filter = partition_id_filter(&partitions);
+                clauses.push(format!("(({signature_filter}){partition_filter})"));
+            }
+        }
+        Ok(clauses.join(" OR "))
+    }
+
+    fn signature_status_filter(&self, signatures: &[impl AsRef<str>]) -> ProcessingResult<String> {
         let mut bucketed_signatures: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         for sig in signatures {
-            let signature_bytes = bs58::decode(sig)
+            let signature_bytes = bs58::decode(sig.as_ref())
                 .into_vec()
                 .map_err(|e| ProcessingError::deserialization("Invalid signature", e))?;
             if signature_bytes.len() != 64 {
