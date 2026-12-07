@@ -5,6 +5,9 @@ writer that matches the same schemas).
 
 See the [Agave 4.4 compatibility and rollout notes](../../docs/agave-4.4-compatibility.md) for request validation, parsed JSON changes, VAT rewards, and ingestion boundaries. See the [Agave 4.5 compatibility notes](../../docs/agave-4.5-compatibility.md) for block revenue sharing rewards and the block-range context check. Build with the pinned Rust 1.99.1 toolchain.
 
+On Linux, add the `jemalloc` Cargo feature to use jemalloc for Rust global allocations.
+Default builds use the system allocator.
+
 ## Supported methods
 
 - `getSignaturesForAddress`

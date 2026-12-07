@@ -8,6 +8,7 @@ authors.workspace = true
 
 [features]
 default = []
+jemalloc = ["dep:tikv-jemallocator"]
 # Optional in-memory "head cache" fed by a Yellowstone DragonsMouth gRPC stream via
 # Complete bank-tagged Yellowstone block updates. This remains non-default
 # because it opens a separate live gRPC subscription.
@@ -108,6 +109,9 @@ yellowstone-grpc-proto = { version = "14.0.1", optional = true }
 base64 = "0.22"
 clickhouse = { version = "0.15", features = ["test-util"] }
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
 
 [build-dependencies]
 tonic-prost-build = { version = "0.14.5", optional = true }

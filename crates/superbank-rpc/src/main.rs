@@ -7,6 +7,10 @@ use clap::Parser;
 use superbank_rpc::{RpcConfig, run_server};
 use tracing_subscriber::EnvFilter;
 
+#[cfg(all(target_os = "linux", feature = "jemalloc"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// Worker and blocking-thread stack for unoptimized builds.
 ///
 /// Debug builds keep large async state machines on the stack while polling the
