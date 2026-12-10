@@ -539,7 +539,11 @@ fn head_extends_disk(state: &AppState, tip_before_lookup: Option<u64>, disk_tip:
     let (Some(head), Some(lookup_tip)) = (state.head_cache.as_ref(), tip_before_lookup) else {
         return false;
     };
-    let start = disk_tip.saturating_add(1);
+    // The disk follows the primary, so a disk tip at or ahead of the head cannot prove absence.
+    if disk_tip >= lookup_tip {
+        return false;
+    }
+    let start = disk_tip + 1;
     // Retention only rises, so the lookup also still held this slot.
     if start < head.min_retained_slot() {
         return false;
@@ -1945,7 +1949,8 @@ mod history_tests {
         finalize(&head, 110..=112, std::time::Instant::now());
         assert!(extends(&state, 109));
         assert!(extends(&state, 111));
-        assert!(extends(&state, 115), "disk ahead of the head tip");
+        assert!(!extends(&state, 112), "disk at the head tip");
+        assert!(!extends(&state, 115), "disk ahead of the head tip");
         assert!(!extends(&state, 108), "slot 109 is in neither tier");
 
         // The head no longer retains the slot after the disk tip.
