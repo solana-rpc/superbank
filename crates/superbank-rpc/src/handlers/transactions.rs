@@ -22,7 +22,7 @@ use tracing::error;
 
 use crate::clickhouse::{
     NumericFilter, PaginationToken, QueryTimings, ResolvedSignatureFilter, SignatureFilter,
-    SignatureSlot, SortOrder, StoredTransactionRecord, TokenAccountsFilter,
+    SignatureLookupSource, SignatureSlot, SortOrder, StoredTransactionRecord, TokenAccountsFilter,
     TransactionStatusFilter, TransactionsForAddressQuery,
 };
 use crate::get_transaction_primary_cache::{PrimaryTransactionCacheKey, record_heap_bytes};
@@ -812,12 +812,18 @@ pub(crate) async fn handle_get_transaction(
         return Ok(json_rpc_null_response(id));
     }
 
+    #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+    let pending = state
+        .transaction_history_cache
+        .pending_absence(signature, absence.remember_tip())
+        .await;
     route.source_clickhouse();
     let transaction_result = if let Some(slot) = requested_slot {
         state
             .clickhouse
             .get_transaction_by_signature_and_slot(signature_str, slot)
             .await
+            .map(|(row, timings)| (row, timings, SignatureLookupSource::Primary))
     } else {
         state
             .clickhouse
@@ -825,8 +831,8 @@ pub(crate) async fn handle_get_transaction(
             .await
     };
     #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
-    remember_transaction_absence(state.as_ref(), &signature, &absence, &transaction_result).await;
-    let (transaction_row, timings) = match transaction_result {
+    remember_transaction_absence(state.as_ref(), &signature, pending, &transaction_result).await;
+    let (transaction_row, timings, _) = match transaction_result {
         Ok(row) => row,
         Err(e) => {
             let operation = if requested_slot.is_some() {
@@ -948,25 +954,22 @@ async fn transaction_absence(
     }
 }
 
-/// Records a null primary answer when this request's disk read proved absence. Errors and
-/// found records, including those that fail the version check, are never recorded. A found
-/// record drops a kept null, because it shows that the proof did not hold.
+/// A fresh primary miss can populate the history cache until a concurrent lookup finds the record.
 #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
 async fn remember_transaction_absence(
     state: &AppState,
     signature: &Signature,
-    absence: &TxAbsence,
-    primary: &crate::processing::ProcessingResult<(Option<StoredTransactionRecord>, QueryTimings)>,
+    pending: Option<crate::status_history_cache::PendingAbsence>,
+    primary: &crate::processing::ProcessingResult<crate::clickhouse::PrimaryTransactionRead>,
 ) {
     let cache = &state.transaction_history_cache;
-    match (absence.remember_tip(), primary) {
-        (Some(tip), Ok((None, _))) => {
-            cache
-                .insert_absent(*signature, tip, std::time::Instant::now())
-                .await;
+    match (pending, primary) {
+        (Some(pending), Ok((None, _, SignatureLookupSource::Primary)))
+            if cache.insert_if_current(pending).await =>
+        {
             metrics::get_transaction_history_cache("inserted");
         }
-        (_, Ok((Some(_), _))) if cache.forget(signature).await => {
+        (_, Ok((Some(_), _, _))) if cache.forget(signature).await => {
             metrics::get_transaction_history_cache("invalidated");
         }
         _ => {}
@@ -2730,12 +2733,25 @@ mod history_tests {
         let mutable = Arc::get_mut(&mut state).unwrap();
         mutable.head_cache = Some(head.clone());
         mutable.transaction_history_cache =
-            StatusHistoryCache::new(entries, 1 << 20, Duration::from_secs(60));
+            StatusHistoryCache::for_transactions(entries, 1 << 20, Duration::from_secs(60));
         (state, head)
     }
 
-    fn primary_null() -> ProcessingResult<(Option<StoredTransactionRecord>, QueryTimings)> {
-        Ok((None, QueryTimings::zero()))
+    fn primary_null() -> ProcessingResult<crate::clickhouse::PrimaryTransactionRead> {
+        Ok((None, QueryTimings::zero(), SignatureLookupSource::Primary))
+    }
+
+    async fn remember(
+        state: &AppState,
+        signature: &Signature,
+        decision: TxAbsence,
+        result: &ProcessingResult<crate::clickhouse::PrimaryTransactionRead>,
+    ) {
+        let pending = state
+            .transaction_history_cache
+            .pending_absence(*signature, decision.remember_tip())
+            .await;
+        remember_transaction_absence(state, signature, pending, result).await;
     }
 
     async fn absence(
@@ -2753,7 +2769,7 @@ mod history_tests {
         let first = absence(&state, &signature, DISK_SPAN).await;
         assert_eq!(first, TxAbsence::Off);
         assert_eq!(first.outcome(), None, "a disabled cache counts nothing");
-        remember_transaction_absence(&state, &signature, &first, &primary_null()).await;
+        remember(&state, &signature, first, &primary_null()).await;
         state
             .transaction_history_cache
             .insert_absent(signature, 109, Instant::now())
@@ -2768,7 +2784,7 @@ mod history_tests {
         let signature = Signature::from([42; 64]);
         let first = absence(&state, &signature, DISK_SPAN).await;
         assert_eq!(first, TxAbsence::Miss(109));
-        remember_transaction_absence(&state, &signature, &first, &primary_null()).await;
+        remember(&state, &signature, first, &primary_null()).await;
         assert_eq!(state.transaction_history_cache.entry_count().await, 1);
         let repeat = absence(&state, &signature, DISK_SPAN).await;
         assert_eq!(repeat, TxAbsence::Hit);
@@ -2788,7 +2804,7 @@ mod history_tests {
         let other = Signature::from([43; 64]);
         let unproven = absence(&state, &other, None).await;
         assert_eq!(unproven, TxAbsence::Bypass(None));
-        remember_transaction_absence(&state, &other, &unproven, &primary_null()).await;
+        remember(&state, &other, unproven, &primary_null()).await;
         assert_eq!(state.transaction_history_cache.entry_count().await, 1);
     }
 
@@ -2864,13 +2880,19 @@ mod history_tests {
         let (state, _) = state_with(110, 10);
         let signature = Signature::from([48; 64]);
         let first = absence(&state, &signature, DISK_SPAN).await;
-        remember_transaction_absence(&state, &signature, &first, &primary_null()).await;
+        remember(&state, &signature, first, &primary_null()).await;
         assert_eq!(absence(&state, &signature, DISK_SPAN).await, TxAbsence::Hit);
+        let pending = state
+            .transaction_history_cache
+            .pending_absence(signature, Some(109))
+            .await;
         let found = Ok((
             Some(crate::tests::base_transaction_record()),
             QueryTimings::zero(),
+            SignatureLookupSource::Primary,
         ));
-        remember_transaction_absence(&state, &signature, &TxAbsence::Bypass(None), &found).await;
+        remember_transaction_absence(&state, &signature, None, &found).await;
+        remember_transaction_absence(&state, &signature, pending, &primary_null()).await;
         assert_eq!(state.transaction_history_cache.entry_count().await, 0);
         assert_eq!(
             absence(&state, &signature, DISK_SPAN).await,
@@ -2884,22 +2906,26 @@ mod history_tests {
         let signature = Signature::from([46; 64]);
         let first = absence(&state, &signature, DISK_SPAN).await;
         assert_eq!(first, TxAbsence::Miss(109));
-        let error: ProcessingResult<(Option<StoredTransactionRecord>, QueryTimings)> =
+        let error: ProcessingResult<crate::clickhouse::PrimaryTransactionRead> =
             Err(ProcessingError::timeout_msg("primary timeout"));
-        remember_transaction_absence(&state, &signature, &first, &error).await;
+        remember(&state, &signature, first, &error).await;
         // A v0 record fails hydration without `maxSupportedTransactionVersion`; it is found.
         for version in [None, Some(0), Some(1)] {
             let mut record = crate::tests::base_transaction_record();
             record.tx_version = version;
-            let found = Ok((Some(record), QueryTimings::zero()));
-            remember_transaction_absence(&state, &signature, &first, &found).await;
+            let found = Ok((
+                Some(record),
+                QueryTimings::zero(),
+                SignatureLookupSource::Primary,
+            ));
+            remember(&state, &signature, first, &found).await;
         }
         assert_eq!(state.transaction_history_cache.entry_count().await, 0);
         assert_eq!(
             absence(&state, &signature, DISK_SPAN).await,
             TxAbsence::Miss(109)
         );
-        remember_transaction_absence(&state, &signature, &first, &primary_null()).await;
+        remember(&state, &signature, first, &primary_null()).await;
         assert_eq!(absence(&state, &signature, DISK_SPAN).await, TxAbsence::Hit);
     }
 }

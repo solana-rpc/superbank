@@ -438,6 +438,23 @@ fn gated_reason(reason: &'static str, gated: bool) -> &'static str {
         reason
     }
 }
+struct TransactionCoverage {
+    span: Option<(u64, u64)>,
+    contiguous: bool,
+    covered_slot: Option<u64>,
+}
+
+impl TransactionCoverage {
+    fn new(coverage: &super::coverage::CoverageMap, retained: u64, pin: Option<u64>) -> Self {
+        let span = coverage.covered_span();
+        Self {
+            span,
+            contiguous: span.is_some() && span == coverage.contiguous_tip_span(),
+            covered_slot: pin.filter(|slot| *slot >= retained && coverage.contains(*slot)),
+        }
+    }
+}
+
 impl DiskCache {
     fn read(&self) -> Option<Read> {
         self.ready().then(|| {
@@ -694,19 +711,15 @@ impl DiskCache {
                 absent_span: None,
             };
         };
-        // One coverage sample bounds both the search and what its miss proves.
-        let (span, contiguous) = {
-            let coverage = self.inner.coverage.read().expect("coverage lock");
-            let span = coverage.covered_span();
-            (
-                span,
-                span.is_some() && span == coverage.contiguous_tip_span(),
-            )
-        };
+        let coverage = TransactionCoverage::new(
+            &self.inner.coverage.read().expect("coverage lock"),
+            self.min_retained_slot(),
+            requested_slot,
+        );
         let started = Instant::now();
         let result = tokio::time::timeout_at(
             read.deadline,
-            self.read_transaction(signature, requested_slot, span, &read),
+            self.read_transaction(signature, &coverage, &read),
         )
         .await;
         let (value, outcome, reason) =
@@ -718,8 +731,8 @@ impl DiskCache {
         crate::metrics::disk_cache_read("get_tx", outcome);
         crate::metrics::disk_cache_key_seconds("get_tx", outcome, elapsed);
         crate::metrics::disk_cache_get_tx_reason(reason);
-        let absent_span = (contiguous && proves_no_position(reason))
-            .then_some(span)
+        let absent_span = (coverage.contiguous && proves_no_position(reason))
+            .then_some(coverage.span)
             .flatten()
             .map(|(floor, tip)| (floor.max(self.min_retained_slot()), tip));
         super::DiskTransactionLookup {
@@ -731,14 +744,11 @@ impl DiskCache {
     async fn read_transaction(
         &self,
         signature: Signature,
-        requested_slot: Option<u64>,
-        span: Option<(u64, u64)>,
+        coverage: &TransactionCoverage,
         read: &Read,
     ) -> ProcessingResult<(DiskTransactionResult, &'static str)> {
-        // Appends need not invalidate the epoch. A slot published after the
-        // signature search began cannot turn that earlier miss into proof.
-        let covered_slot = requested_slot.filter(|slot| self.covers_slot(*slot));
-        let candidates = self.position_candidates_in(span, &signature);
+        let covered_slot = coverage.covered_slot;
+        let candidates = self.position_candidates_in(coverage.span, &signature);
         if let Some(candidates) = &candidates {
             // DISK_CACHE_FUSED_GET_TX=false: the two-step lookup alone, as before the fused read.
             if !self.inner.cfg.fused_get_tx {
@@ -1402,6 +1412,24 @@ mod window_tests {
 
     fn covered(_: u64) -> bool {
         true
+    }
+
+    #[test]
+    fn pinned_absence_is_limited_to_the_searched_coverage() {
+        let mut coverage = super::super::coverage::CoverageMap::new();
+        coverage.insert_range(90, 99);
+        let read = TransactionCoverage::new(&coverage, 90, Some(100));
+        coverage.insert(100);
+        assert_eq!(read.span, Some((90, 99)));
+        assert_eq!(read.covered_slot, None);
+        assert_eq!(
+            TransactionCoverage::new(&coverage, 90, Some(100)).covered_slot,
+            Some(100)
+        );
+        assert_eq!(
+            TransactionCoverage::new(&coverage, 91, Some(90)).covered_slot,
+            None
+        );
     }
 
     #[test]

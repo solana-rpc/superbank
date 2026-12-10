@@ -38,19 +38,14 @@ impl Harness {
     /// One request's response body and the primary position lookups it issued. The head
     /// tip advances just before the request so its age stays within the trusted bound.
     async fn transaction(&mut self, signature: Signature, config: Value) -> (Value, u64) {
-        self.state
-            .clickhouse
-            .signature_slot_cache
-            .clear_for_tests()
-            .await;
         let before = primary_lookups(&self.client, &self.source_database).await;
         self.head_tip += 1;
         advance_head(&self.head, self.head_tip, self.head_tip);
-        let response = crate::handlers::transactions::handle_get_transaction(
+        let response = Box::pin(crate::handlers::transactions::handle_get_transaction(
             self.state.clone(),
             json!(1),
             Some(vec![json!(signature.to_string()), config]),
-        )
+        ))
         .await
         .unwrap();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -66,6 +61,14 @@ impl Harness {
         let (body, primary) = self.transaction(signature, json!({})).await;
         assert!(body.get("error").is_none(), "{body}");
         (body["result"].clone(), primary)
+    }
+
+    fn set_slot_cache_ttl(&mut self, ttl: Duration) {
+        Arc::get_mut(&mut self.state)
+            .unwrap()
+            .clickhouse
+            .signature_slot_cache =
+            Arc::new(crate::clickhouse::SignatureSlotCache::new(ttl, ttl, 100));
     }
 
     fn with_history_cache(&mut self, cache: StatusHistoryCache) {
@@ -86,7 +89,7 @@ fn found(lookup: &DiskTransactionLookup) -> Option<u64> {
 #[tokio::test]
 #[ignore = "requires disposable ClickHouse: DISK_CACHE_TEST_URL=http://127.0.0.1:18195"]
 async fn transaction_history_cache_clickhouse_integration() {
-    let (client, source, cache) = address_latency::setup(Duration::from_secs(2)).await;
+    let (client, source, cache) = Box::pin(address_latency::setup(Duration::from_secs(2))).await;
     let cache = Arc::new(cache);
     let cache_database = cache.inner.cfg.database.clone();
     let source_database = cache_database.trim_end_matches("_cache").to_string();
@@ -171,12 +174,13 @@ async fn transaction_history_cache_clickhouse_integration() {
         head_tip: 112,
     };
 
+    h.set_slot_cache_ttl(Duration::ZERO);
     // Disabled (the default): every request asks the primary.
     for _ in 0..2 {
         assert_eq!(h.result(absent).await, (Value::Null, 1));
     }
 
-    h.with_history_cache(StatusHistoryCache::new(
+    h.with_history_cache(StatusHistoryCache::for_transactions(
         1000,
         1 << 20,
         Duration::from_secs(60),
@@ -228,6 +232,18 @@ async fn transaction_history_cache_clickhouse_integration() {
         .await;
     assert_eq!((body["result"]["slot"].clone(), primary), (json!(5), 1));
     assert_eq!(h.state.transaction_history_cache.entry_count().await, 1);
+
+    // A pinned primary hit invalidates the history entry while the lower cache still holds its miss.
+    h.set_slot_cache_ttl(Duration::from_secs(60));
+    let lower_miss = named_signature("backfill", 5);
+    assert_eq!(h.result(lower_miss).await, (Value::Null, 1));
+    execute(&client, &format!("INSERT INTO {source_database}.transactions (signature,slot,slot_idx,tx_signatures,tx_account_keys,tx_num_required_signatures,meta_status_ok,meta_pre_balances,meta_post_balances) VALUES (toFixedString('backfill-5',64),5,0,[toFixedString('backfill-5',64)],[toFixedString('address',32)],1,1,[10000],[10000])")).await;
+    let (pinned, _) = h.transaction(lower_miss, json!({"slot": 5})).await;
+    assert_eq!(pinned["result"]["slot"], 5);
+    assert_eq!(h.result(lower_miss).await, (Value::Null, 0));
+    h.set_slot_cache_ttl(Duration::ZERO);
+    let (row, primary) = h.result(lower_miss).await;
+    assert_eq!((row["slot"].as_u64(), primary), (Some(5), 1));
 
     // A disconnected head proves nothing newer than the disk tip.
     h.head.coverage.write().unwrap().disconnect();
@@ -335,7 +351,7 @@ async fn transaction_history_cache_clickhouse_integration() {
     cache.build_signature_indexes().await;
 
     // TTL expiry. Each request flushes the query log twice, so the TTL allows for that.
-    h.with_history_cache(StatusHistoryCache::new(
+    h.with_history_cache(StatusHistoryCache::for_transactions(
         1000,
         1 << 20,
         Duration::from_secs(5),

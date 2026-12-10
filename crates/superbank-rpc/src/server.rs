@@ -557,7 +557,7 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
             args.signature_status_history_cache_max_bytes,
             Duration::from_secs(args.signature_status_history_cache_ttl_secs),
         ),
-        transaction_history_cache: StatusHistoryCache::new(
+        transaction_history_cache: StatusHistoryCache::for_transactions(
             args.get_transaction_history_cache_entries,
             args.get_transaction_history_cache_max_bytes,
             Duration::from_secs(args.get_transaction_history_cache_ttl_secs),
