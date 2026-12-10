@@ -91,6 +91,14 @@ impl StatusHistoryCache {
         })
     }
 
+    /// Drop the recorded absence of `signature`. Returns whether one was kept.
+    pub(crate) async fn forget(&self, signature: &Signature) -> bool {
+        match self.inner.as_ref() {
+            Some(cache) => cache.remove(signature).await.is_some(),
+            None => false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn entry_count(&self) -> u64 {
         match self.inner.as_ref() {

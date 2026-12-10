@@ -931,7 +931,11 @@ async fn transaction_absence(
         head.get_meta(signature, CommitmentLevel::Processed)
             .is_some()
     });
-    if head_holds || !super::signatures::head_extends_disk(state, head_tip, tip) {
+    // The disk is filled from the primary, so a disk tip at or above the head tip means the
+    // primary can hold newer slots that the head has not seen.
+    let head_behind_disk = head_tip.is_none_or(|head_tip| tip >= head_tip);
+    if head_holds || head_behind_disk || !super::signatures::head_extends_disk(state, head_tip, tip)
+    {
         return TxAbsence::Bypass(Some(tip));
     }
     if cache
@@ -945,7 +949,8 @@ async fn transaction_absence(
 }
 
 /// Records a null primary answer when this request's disk read proved absence. Errors and
-/// found records, including those that fail the version check, are never recorded.
+/// found records, including those that fail the version check, are never recorded. A found
+/// record drops a kept null, because it shows that the proof did not hold.
 #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
 async fn remember_transaction_absence(
     state: &AppState,
@@ -953,12 +958,18 @@ async fn remember_transaction_absence(
     absence: &TxAbsence,
     primary: &crate::processing::ProcessingResult<(Option<StoredTransactionRecord>, QueryTimings)>,
 ) {
-    if let (Some(tip), Ok((None, _))) = (absence.remember_tip(), primary) {
-        state
-            .transaction_history_cache
-            .insert_absent(*signature, tip, std::time::Instant::now())
-            .await;
-        metrics::get_transaction_history_cache("inserted");
+    let cache = &state.transaction_history_cache;
+    match (absence.remember_tip(), primary) {
+        (Some(tip), Ok((None, _))) => {
+            cache
+                .insert_absent(*signature, tip, std::time::Instant::now())
+                .await;
+            metrics::get_transaction_history_cache("inserted");
+        }
+        (_, Ok((Some(_), _))) if cache.forget(signature).await => {
+            metrics::get_transaction_history_cache("invalidated");
+        }
+        _ => {}
     }
 }
 
@@ -2765,8 +2776,8 @@ mod history_tests {
 
         // The disk floor moved past the recorded tip: slot 110 is no longer proven.
         assert_eq!(
-            absence(&state, &signature, Some((111, 115))).await,
-            TxAbsence::Miss(115)
+            absence(&state, &signature, Some((111, 111))).await,
+            TxAbsence::Miss(111)
         );
         // A pinned slot neither reads nor records.
         assert_eq!(
@@ -2823,6 +2834,47 @@ mod history_tests {
         assert_eq!(
             absence(&state, &signature, DISK_SPAN).await,
             TxAbsence::Bypass(Some(109))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disk_tip_at_or_above_the_head_tip_bypasses() {
+        // The head's finalized tip is 112.
+        let (state, _) = state_with(110, 10);
+        let signature = Signature::from([47; 64]);
+        state
+            .transaction_history_cache
+            .insert_absent(signature, 109, Instant::now())
+            .await;
+        assert_eq!(
+            absence(&state, &signature, Some((10, 111))).await,
+            TxAbsence::Hit
+        );
+        for disk_tip in [112, 115] {
+            assert_eq!(
+                absence(&state, &signature, Some((10, disk_tip))).await,
+                TxAbsence::Bypass(Some(disk_tip)),
+                "the primary holds at least slot {disk_tip}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_found_record_drops_a_kept_null() {
+        let (state, _) = state_with(110, 10);
+        let signature = Signature::from([48; 64]);
+        let first = absence(&state, &signature, DISK_SPAN).await;
+        remember_transaction_absence(&state, &signature, &first, &primary_null()).await;
+        assert_eq!(absence(&state, &signature, DISK_SPAN).await, TxAbsence::Hit);
+        let found = Ok((
+            Some(crate::tests::base_transaction_record()),
+            QueryTimings::zero(),
+        ));
+        remember_transaction_absence(&state, &signature, &TxAbsence::Bypass(None), &found).await;
+        assert_eq!(state.transaction_history_cache.entry_count().await, 0);
+        assert_eq!(
+            absence(&state, &signature, DISK_SPAN).await,
+            TxAbsence::Miss(109)
         );
     }
 
