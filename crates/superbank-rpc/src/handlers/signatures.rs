@@ -1948,6 +1948,50 @@ mod below_floor_tests {
     }
 
     #[tokio::test]
+    async fn hot_fanout_neither_reads_nor_writes_below_floor_pages() {
+        let mut state = crate::tests::test_state_with_clickhouse_url("http://127.0.0.1:1");
+        let address = Pubkey::new_from_array([7; 32]);
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .clickhouse
+            .set_hot_fanout_for_tests(address);
+        let cache = GsfaBelowFloorCache::new(Duration::from_secs(60), 1 << 20);
+        let key = cache
+            .key(address, (FLOOR, TIP), SlotBoundary::Slot(FLOOR), None)
+            .unwrap();
+        let address_str = address.to_string();
+        for seeded in [false, true] {
+            if seeded {
+                let row = SignatureRecord {
+                    signature: "cached".to_owned(),
+                    slot: FLOOR - 1,
+                    slot_idx: 0,
+                    err: None,
+                    memo: None,
+                    block_time: None,
+                };
+                cache.insert(key, 1, &[row], Instant::now()).await;
+            }
+            let mut route = RouteMetric::for_state("getSignaturesForAddress", &state);
+            let (rows, _, _) = serial_gsfa_page(
+                &state,
+                &mut route,
+                async { short_local_page() },
+                &cache,
+                &address_str,
+                1,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(rows.is_empty(), "the empty fan-out answered");
+            let cached = cache.get(&key, 1, Instant::now()).await;
+            assert_eq!(cached.as_ref().map(Vec::len), seeded.then_some(1));
+        }
+    }
+
+    #[tokio::test]
     async fn primary_error_is_not_cached_and_a_hit_skips_the_primary() {
         // The primary is unreachable, so only a cached page can answer.
         let state = crate::tests::test_state_with_clickhouse_url("http://127.0.0.1:1");

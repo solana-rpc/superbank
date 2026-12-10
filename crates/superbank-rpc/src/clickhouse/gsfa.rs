@@ -1457,6 +1457,15 @@ mod tests {
         })
     }
 
+    #[cfg(feature = "disk-cache")]
+    impl ClickHouseClient {
+        pub(crate) fn set_hot_fanout_for_tests(&mut self, address: Pubkey) {
+            self.routing_policy.scope = RoutingScope::ShardDirect;
+            self.gsfa_hot_pubkeys.insert(address);
+            self.shard_topology = Some(empty_test_topology());
+        }
+    }
+
     #[test]
     fn gsfa_signatures_query_uses_inner_raw_signature_ordering() {
         let sql = build_gsfa_signatures_query(
