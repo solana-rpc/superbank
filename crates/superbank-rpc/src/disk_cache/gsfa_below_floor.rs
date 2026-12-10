@@ -131,17 +131,37 @@ impl GsfaBelowFloorCache {
 
 /// Estimated bytes of an entry besides its rows: key, page, `Arc` and moka bookkeeping.
 const ENTRY_OVERHEAD_BYTES: usize = size_of::<BelowFloorKey>() + size_of::<BelowFloorPage>() + 128;
-/// Estimated heap bytes of one row's transaction error value.
-const ERR_BYTES: usize = 128;
+/// Bytes of one `BTreeMap` node of a JSON object: 11 keys, 11 values, a parent link and lengths.
+const JSON_MAP_NODE_BYTES: usize = 11 * (size_of::<String>() + size_of::<serde_json::Value>()) + 16;
 
 fn page_weight(rows: &[SignatureRecord]) -> u32 {
     let bytes = rows.iter().fold(ENTRY_OVERHEAD_BYTES, |sum, row| {
         sum.saturating_add(size_of::<SignatureRecord>())
             .saturating_add(row.signature.capacity())
             .saturating_add(row.memo.as_ref().map_or(0, String::capacity))
-            .saturating_add(if row.err.is_some() { ERR_BYTES } else { 0 })
+            .saturating_add(row.err.as_ref().map_or(0, json_heap_bytes))
     });
     u32::try_from(bytes).unwrap_or(u32::MAX)
+}
+
+/// Estimated heap bytes of a JSON value, such as a row's transaction error.
+fn json_heap_bytes(value: &serde_json::Value) -> usize {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => text.capacity(),
+        Value::Array(items) => items.iter().fold(
+            items.capacity().saturating_mul(size_of::<Value>()),
+            |sum, item| sum.saturating_add(json_heap_bytes(item)),
+        ),
+        Value::Object(map) => map.iter().fold(
+            map.len().div_ceil(11).saturating_mul(JSON_MAP_NODE_BYTES),
+            |sum, (key, item)| {
+                sum.saturating_add(key.capacity())
+                    .saturating_add(json_heap_bytes(item))
+            },
+        ),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
 }
 
 #[cfg(test)]
@@ -291,6 +311,26 @@ mod tests {
         let at = |floor| cache.key(address(1), (floor, TIP), SlotBoundary::Slot(floor), None);
         assert!(at(floor).is_some());
         assert!(at(floor + 1).is_none(), "rows below the floor may lag");
+    }
+
+    #[test]
+    fn error_rows_weigh_their_json_maps() {
+        let error = serde_json::to_value(
+            crate::solana_sdk::transaction::TransactionError::InstructionError(
+                0,
+                crate::solana_sdk::instruction::InstructionError::Custom(6_001),
+            ),
+        )
+        .expect("error to JSON");
+        // Two one-entry maps, a two-item array and two keys: a counting allocator measured 1,350 bytes.
+        assert!((1_300..=1_500).contains(&json_heap_bytes(&error)));
+        let mut failed = rows(1);
+        failed[0].err = Some(error);
+        assert!(page_weight(&failed) >= page_weight(&rows(1)) + 1_300);
+        let unit =
+            serde_json::to_value(crate::solana_sdk::transaction::TransactionError::AccountInUse)
+                .expect("error to JSON");
+        assert_eq!(json_heap_bytes(&unit), "AccountInUse".len());
     }
 
     #[tokio::test]

@@ -804,7 +804,7 @@ export default {
         opt('DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES', {
           type: 'u64 (bytes)',
           default: '67108864',
-          text: 'Byte cap of that below-floor page cache, about 200 bytes per row. Zero disables the cache.',
+          text: 'Byte cap of that below-floor page cache, about 200 bytes per row and 1.5 KB per row with a transaction error. Zero disables the cache.',
           relations: [{ type: 'see', to: 'DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS' }],
         }),
       ],

@@ -638,9 +638,13 @@ async fn serial_gsfa_page(
         }
         Some(page) => {
             let clamped = clamp_before_to_floor(before, page.floor);
-            let key = Pubkey::from_str(address).ok().and_then(|address| {
-                below_floor.key(address, (page.floor, page.tip), clamped, until)
-            });
+            // The hot fan-out drops duplicate rows, so its page can be short while older rows remain.
+            let key = Pubkey::from_str(address)
+                .ok()
+                .filter(|address| !state.clickhouse.should_use_gsfa_hot_fanout(address))
+                .and_then(|address| {
+                    below_floor.key(address, (page.floor, page.tip), clamped, until)
+                });
             (Some(clamped), limit - page.records.len() as u64, key)
         }
         None => (before, limit, None),
