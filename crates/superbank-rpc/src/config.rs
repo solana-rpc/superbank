@@ -153,6 +153,32 @@ pub struct RpcConfig {
     )]
     pub(crate) signature_status_history_cache_ttl_secs: u64,
 
+    /// Signatures whose null primary getTransaction answer is remembered; zero (the
+    /// default) disables the absence cache.
+    #[arg(
+        long,
+        env = "GET_TRANSACTION_HISTORY_CACHE_ENTRIES",
+        default_value_t = 0
+    )]
+    pub(crate) get_transaction_history_cache_entries: u64,
+
+    /// Memory bound for the getTransaction absence cache (bytes; ~384 per entry).
+    #[arg(
+        long,
+        env = "GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES",
+        default_value_t = 64 * 1024 * 1024
+    )]
+    pub(crate) get_transaction_history_cache_max_bytes: u64,
+
+    /// How long a null primary getTransaction answer may skip the primary (seconds, 1-300).
+    #[arg(
+        long,
+        env = "GET_TRANSACTION_HISTORY_CACHE_TTL_SECS",
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(1..=300)
+    )]
+    pub(crate) get_transaction_history_cache_ttl_secs: u64,
+
     /// Compress JSON-RPC responses when the client advertises gzip support.
     #[arg(long, env = "RPC_RESPONSE_GZIP_ENABLED", default_value_t = false)]
     pub(crate) rpc_response_gzip_enabled: bool,
@@ -1404,6 +1430,38 @@ mod config_tests {
                 RpcConfig::try_parse_from([
                     "superbank-rpc",
                     "--signature-status-history-cache-ttl-secs",
+                    ttl,
+                ])
+                .is_err(),
+                "{ttl}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_transaction_history_cache_flags() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.get_transaction_history_cache_entries, 0);
+        assert_eq!(
+            cfg.get_transaction_history_cache_max_bytes,
+            64 * 1024 * 1024
+        );
+        assert_eq!(cfg.get_transaction_history_cache_ttl_secs, 300);
+
+        let _entries = EnvVarGuard::set("GET_TRANSACTION_HISTORY_CACHE_ENTRIES", "100000");
+        let _bytes = EnvVarGuard::set("GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES", "1048576");
+        let _ttl = EnvVarGuard::set("GET_TRANSACTION_HISTORY_CACHE_TTL_SECS", "60");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.get_transaction_history_cache_entries, 100_000);
+        assert_eq!(cfg.get_transaction_history_cache_max_bytes, 1_048_576);
+        assert_eq!(cfg.get_transaction_history_cache_ttl_secs, 60);
+
+        for ttl in ["0", "301"] {
+            assert!(
+                RpcConfig::try_parse_from([
+                    "superbank-rpc",
+                    "--get-transaction-history-cache-ttl-secs",
                     ttl,
                 ])
                 .is_err(),

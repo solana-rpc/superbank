@@ -22,7 +22,7 @@ use tracing::error;
 
 use crate::clickhouse::{
     NumericFilter, PaginationToken, QueryTimings, ResolvedSignatureFilter, SignatureFilter,
-    SignatureSlot, SortOrder, StoredTransactionRecord, TokenAccountsFilter,
+    SignatureLookupSource, SignatureSlot, SortOrder, StoredTransactionRecord, TokenAccountsFilter,
     TransactionStatusFilter, TransactionsForAddressQuery,
 };
 use crate::get_transaction_primary_cache::{PrimaryTransactionCacheKey, record_heap_bytes};
@@ -81,6 +81,12 @@ pub(crate) mod not_found {
     pub(crate) const DISK_MISS: &str = "disk_miss";
     /// The primary returned no row and no other reason applies.
     pub(crate) const CLICKHOUSE_NULL: &str = "clickhouse_null";
+    /// A recorded primary null still stands (`GET_TRANSACTION_HISTORY_CACHE_ENTRIES`).
+    #[cfg_attr(
+        not(all(feature = "disk-cache", feature = "grpc-head-cache")),
+        allow(dead_code)
+    )]
+    pub(crate) const HISTORY_CACHE: &str = "history_cache";
 
     /// `head_processed_only` outranks the tier that answered; the window reasons refine only
     /// the primary's null.
@@ -712,10 +718,17 @@ pub(crate) async fn handle_get_transaction(
 
     // Disk results are finalized. Only a successful lookup with matching coverage
     // can prove absence at a pinned slot; unavailable reads must reach the primary.
+    #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+    let mut disk_absent_span = None;
     #[cfg(feature = "disk-cache")]
     if let Some(disk) = state.disk_cache() {
         route.disk_cache_read();
-        let disk_result = disk.get_tx(signature, requested_slot).await;
+        let lookup = disk.get_tx_detailed(signature, requested_slot).await;
+        #[cfg(feature = "grpc-head-cache")]
+        {
+            disk_absent_span = lookup.absent_span;
+        }
+        let disk_result = lookup.result;
         if let crate::disk_cache::DiskTransactionResult::Found(record) = disk_result {
             if requested_slot.is_some_and(|slot| record.slot != slot) {
                 route.source_disk_cache();
@@ -779,19 +792,47 @@ pub(crate) async fn handle_get_transaction(
         .await;
     }
 
+    #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+    let absence =
+        transaction_absence(state.as_ref(), &signature, requested_slot, disk_absent_span).await;
+    #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+    if let Some(outcome) = absence.outcome() {
+        metrics::get_transaction_history_cache(outcome);
+    }
+    #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+    if absence == TxAbsence::Hit {
+        route.source_response_cache();
+        route.not_found();
+        record_not_found(
+            state.as_ref(),
+            &signature,
+            requested_slot,
+            not_found::HISTORY_CACHE,
+        );
+        return Ok(json_rpc_null_response(id));
+    }
+
+    #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+    let pending = state
+        .transaction_history_cache
+        .pending_absence(signature, absence.remember_tip())
+        .await;
     route.source_clickhouse();
     let transaction_result = if let Some(slot) = requested_slot {
         state
             .clickhouse
             .get_transaction_by_signature_and_slot(signature_str, slot)
             .await
+            .map(|(row, timings)| (row, timings, SignatureLookupSource::Primary))
     } else {
         state
             .clickhouse
             .get_transaction_by_signature(signature_str)
             .await
     };
-    let (transaction_row, timings) = match transaction_result {
+    #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+    remember_transaction_absence(state.as_ref(), &signature, pending, &transaction_result).await;
+    let (transaction_row, timings, _) = match transaction_result {
         Ok(row) => row,
         Err(e) => {
             let operation = if requested_slot.is_some() {
@@ -838,6 +879,101 @@ pub(crate) async fn handle_get_transaction(
         Some(timings),
     )
     .await
+}
+
+/// What the getTransaction absence cache decided for one request.
+#[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxAbsence {
+    /// The cache is disabled or the request pins a `slot`: no read, no record.
+    Off,
+    /// No proof for this request: ask the primary, and record a null at this disk tip if set.
+    Bypass(Option<u64>),
+    /// The proof holds but no null is recorded: ask the primary, and record a null.
+    Miss(u64),
+    /// A recorded primary null still stands: answer null without the primary.
+    Hit,
+}
+
+#[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+impl TxAbsence {
+    fn outcome(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Bypass(_) => Some("bypass"),
+            Self::Miss(_) => Some("miss"),
+            Self::Hit => Some("hit"),
+        }
+    }
+
+    fn remember_tip(self) -> Option<u64> {
+        match self {
+            Self::Bypass(tip) => tip,
+            Self::Miss(tip) => Some(tip),
+            Self::Off | Self::Hit => None,
+        }
+    }
+}
+
+/// Checks the proof of `head_extends_disk` for one unpinned getTransaction: the disk read
+/// found no position in its span, and the head holds no record of the signature.
+#[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+async fn transaction_absence(
+    state: &AppState,
+    signature: &Signature,
+    requested_slot: Option<u64>,
+    disk_absent_span: Option<(u64, u64)>,
+) -> TxAbsence {
+    let cache = &state.transaction_history_cache;
+    if !cache.enabled() || requested_slot.is_some() {
+        return TxAbsence::Off;
+    }
+    let Some((floor, tip)) = disk_absent_span else {
+        return TxAbsence::Bypass(None);
+    };
+    // Take the head tip before the head lookup, and the lookup before `head_extends_disk`.
+    let head_tip = super::signatures::trusted_head_finalized_tip(state);
+    let head_holds = state.head_cache.as_ref().is_some_and(|head| {
+        head.get_meta(signature, CommitmentLevel::Processed)
+            .is_some()
+    });
+    // The disk is filled from the primary, so a disk tip at or above the head tip means the
+    // primary can hold newer slots that the head has not seen.
+    let head_behind_disk = head_tip.is_none_or(|head_tip| tip >= head_tip);
+    if head_holds || head_behind_disk || !super::signatures::head_extends_disk(state, head_tip, tip)
+    {
+        return TxAbsence::Bypass(Some(tip));
+    }
+    if cache
+        .is_absent(signature, floor, std::time::Instant::now())
+        .await
+    {
+        TxAbsence::Hit
+    } else {
+        TxAbsence::Miss(tip)
+    }
+}
+
+/// A fresh primary miss can populate the history cache until a concurrent lookup finds the record.
+#[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+async fn remember_transaction_absence(
+    state: &AppState,
+    signature: &Signature,
+    pending: Option<crate::status_history_cache::PendingAbsence>,
+    primary: &crate::processing::ProcessingResult<crate::clickhouse::PrimaryTransactionRead>,
+) {
+    let cache = &state.transaction_history_cache;
+    match (pending, primary) {
+        (Some(pending), Ok((None, _, SignatureLookupSource::Primary)))
+            if cache.insert_if_current(pending).await =>
+        {
+            metrics::get_transaction_history_cache("inserted");
+        }
+        (_, Ok((Some(_), _, _))) if cache.forget(signature).await => {
+            metrics::get_transaction_history_cache("invalidated");
+        }
+        _ => {}
+    }
 }
 
 /// A cached tip older than this is skipped rather than recorded as a skewed age.
@@ -2558,5 +2694,238 @@ mod tests {
         assert_eq!(pick_slot_age_tip(0, 0, fresh, now), Err("no_tip"));
         // An update stamped after `now` (clock step) is fresh, not an underflow.
         assert_eq!(pick_slot_age_tip(0, 400, now + 5, now), Ok(400));
+    }
+}
+
+#[cfg(all(test, feature = "disk-cache", feature = "grpc-head-cache"))]
+mod history_tests {
+    use super::*;
+    use crate::head_cache::HeadCache;
+    use crate::head_cache::coverage::Link;
+    use crate::processing::{ProcessingError, ProcessingResult};
+    use crate::status_history_cache::StatusHistoryCache;
+    use std::time::{Duration, Instant};
+
+    /// A disk read that found no position in slots 10 to 109.
+    const DISK_SPAN: Option<(u64, u64)> = Some((10, 109));
+
+    fn finalize(head: &HeadCache, slots: std::ops::RangeInclusive<u64>) {
+        let mut proof = head.coverage.write().unwrap();
+        for slot in slots {
+            proof.metadata(Link {
+                slot,
+                hash: [slot as u8; 32],
+                parent: slot - 1,
+                parent_hash: [(slot - 1) as u8; 32],
+            });
+            proof.observe(slot, CommitmentLevel::Finalized, Instant::now());
+            proof.publish(slot, CommitmentLevel::Finalized);
+        }
+    }
+
+    /// A connected head with a verified finalized chain from `first` to 112, and an absence
+    /// cache of `entries` (zero disables it).
+    fn state_with(first: u64, entries: u64) -> (Arc<AppState>, Arc<HeadCache>) {
+        let head = Arc::new(HeadCache::new(600, 8));
+        head.coverage.write().unwrap().connect();
+        finalize(&head, first..=112);
+        let mut state = crate::tests::test_state_with_clickhouse_url("http://127.0.0.1:1");
+        let mutable = Arc::get_mut(&mut state).unwrap();
+        mutable.head_cache = Some(head.clone());
+        mutable.transaction_history_cache =
+            StatusHistoryCache::for_transactions(entries, 1 << 20, Duration::from_secs(60));
+        (state, head)
+    }
+
+    fn primary_null() -> ProcessingResult<crate::clickhouse::PrimaryTransactionRead> {
+        Ok((None, QueryTimings::zero(), SignatureLookupSource::Primary))
+    }
+
+    async fn remember(
+        state: &AppState,
+        signature: &Signature,
+        decision: TxAbsence,
+        result: &ProcessingResult<crate::clickhouse::PrimaryTransactionRead>,
+    ) {
+        let pending = state
+            .transaction_history_cache
+            .pending_absence(*signature, decision.remember_tip())
+            .await;
+        remember_transaction_absence(state, signature, pending, result).await;
+    }
+
+    async fn absence(
+        state: &AppState,
+        signature: &Signature,
+        span: Option<(u64, u64)>,
+    ) -> TxAbsence {
+        transaction_absence(state, signature, None, span).await
+    }
+
+    #[tokio::test]
+    async fn flag_off_never_skips_the_primary() {
+        let (state, _) = state_with(110, 0);
+        let signature = Signature::from([41; 64]);
+        let first = absence(&state, &signature, DISK_SPAN).await;
+        assert_eq!(first, TxAbsence::Off);
+        assert_eq!(first.outcome(), None, "a disabled cache counts nothing");
+        remember(&state, &signature, first, &primary_null()).await;
+        state
+            .transaction_history_cache
+            .insert_absent(signature, 109, Instant::now())
+            .await;
+        assert_eq!(absence(&state, &signature, DISK_SPAN).await, TxAbsence::Off);
+        assert_eq!(state.transaction_history_cache.entry_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn recorded_null_is_skipped_while_the_head_extends_the_disk_tip() {
+        let (state, _) = state_with(110, 10);
+        let signature = Signature::from([42; 64]);
+        let first = absence(&state, &signature, DISK_SPAN).await;
+        assert_eq!(first, TxAbsence::Miss(109));
+        remember(&state, &signature, first, &primary_null()).await;
+        assert_eq!(state.transaction_history_cache.entry_count().await, 1);
+        let repeat = absence(&state, &signature, DISK_SPAN).await;
+        assert_eq!(repeat, TxAbsence::Hit);
+        assert_eq!(repeat.outcome(), Some("hit"));
+
+        // The disk floor moved past the recorded tip: slot 110 is no longer proven.
+        assert_eq!(
+            absence(&state, &signature, Some((111, 111))).await,
+            TxAbsence::Miss(111)
+        );
+        // A pinned slot neither reads nor records.
+        assert_eq!(
+            transaction_absence(&state, &signature, Some(50), DISK_SPAN).await,
+            TxAbsence::Off
+        );
+        // A disk read that proved nothing bypasses and records nothing.
+        let other = Signature::from([43; 64]);
+        let unproven = absence(&state, &other, None).await;
+        assert_eq!(unproven, TxAbsence::Bypass(None));
+        remember(&state, &other, unproven, &primary_null()).await;
+        assert_eq!(state.transaction_history_cache.entry_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_gap_after_the_disk_tip_or_an_untrusted_head_bypasses() {
+        // The head chain starts at 111, so slot 110 is in neither tier.
+        let (state, head) = state_with(111, 10);
+        let signature = Signature::from([44; 64]);
+        state
+            .transaction_history_cache
+            .insert_absent(signature, 109, Instant::now())
+            .await;
+        let gap = absence(&state, &signature, DISK_SPAN).await;
+        assert_eq!(gap, TxAbsence::Bypass(Some(109)));
+        assert_eq!(gap.outcome(), Some("bypass"));
+        // A disk read through slot 110 closes the gap.
+        assert_eq!(
+            absence(&state, &signature, Some((10, 110))).await,
+            TxAbsence::Hit
+        );
+        head.coverage.write().unwrap().disconnect();
+        assert_eq!(
+            absence(&state, &signature, Some((10, 110))).await,
+            TxAbsence::Bypass(Some(110))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signature_the_head_holds_is_not_skipped() {
+        let (state, head) = state_with(110, 10);
+        let signature = Signature::from([45; 64]);
+        state
+            .transaction_history_cache
+            .insert_absent(signature, 109, Instant::now())
+            .await;
+        assert_eq!(absence(&state, &signature, DISK_SPAN).await, TxAbsence::Hit);
+        // The head holds it below every commitment a request can ask for.
+        let mut record = crate::tests::base_transaction_record();
+        record.slot = 113;
+        record.signature = [45; 64];
+        record.tx_signatures = vec![[45; 64]];
+        head.insert_for_tests(signature, record, 0, &[], CommitmentLevel::Processed);
+        assert_eq!(
+            absence(&state, &signature, DISK_SPAN).await,
+            TxAbsence::Bypass(Some(109))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_disk_tip_at_or_above_the_head_tip_bypasses() {
+        // The head's finalized tip is 112.
+        let (state, _) = state_with(110, 10);
+        let signature = Signature::from([47; 64]);
+        state
+            .transaction_history_cache
+            .insert_absent(signature, 109, Instant::now())
+            .await;
+        assert_eq!(
+            absence(&state, &signature, Some((10, 111))).await,
+            TxAbsence::Hit
+        );
+        for disk_tip in [112, 115] {
+            assert_eq!(
+                absence(&state, &signature, Some((10, disk_tip))).await,
+                TxAbsence::Bypass(Some(disk_tip)),
+                "the primary holds at least slot {disk_tip}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_found_record_drops_a_kept_null() {
+        let (state, _) = state_with(110, 10);
+        let signature = Signature::from([48; 64]);
+        let first = absence(&state, &signature, DISK_SPAN).await;
+        remember(&state, &signature, first, &primary_null()).await;
+        assert_eq!(absence(&state, &signature, DISK_SPAN).await, TxAbsence::Hit);
+        let pending = state
+            .transaction_history_cache
+            .pending_absence(signature, Some(109))
+            .await;
+        let found = Ok((
+            Some(crate::tests::base_transaction_record()),
+            QueryTimings::zero(),
+            SignatureLookupSource::Primary,
+        ));
+        remember_transaction_absence(&state, &signature, None, &found).await;
+        remember_transaction_absence(&state, &signature, pending, &primary_null()).await;
+        assert_eq!(state.transaction_history_cache.entry_count().await, 0);
+        assert_eq!(
+            absence(&state, &signature, DISK_SPAN).await,
+            TxAbsence::Miss(109)
+        );
+    }
+
+    #[tokio::test]
+    async fn errors_and_version_errors_are_not_cached() {
+        let (state, _) = state_with(110, 10);
+        let signature = Signature::from([46; 64]);
+        let first = absence(&state, &signature, DISK_SPAN).await;
+        assert_eq!(first, TxAbsence::Miss(109));
+        let error: ProcessingResult<crate::clickhouse::PrimaryTransactionRead> =
+            Err(ProcessingError::timeout_msg("primary timeout"));
+        remember(&state, &signature, first, &error).await;
+        // A v0 record fails hydration without `maxSupportedTransactionVersion`; it is found.
+        for version in [None, Some(0), Some(1)] {
+            let mut record = crate::tests::base_transaction_record();
+            record.tx_version = version;
+            let found = Ok((
+                Some(record),
+                QueryTimings::zero(),
+                SignatureLookupSource::Primary,
+            ));
+            remember(&state, &signature, first, &found).await;
+        }
+        assert_eq!(state.transaction_history_cache.entry_count().await, 0);
+        assert_eq!(
+            absence(&state, &signature, DISK_SPAN).await,
+            TxAbsence::Miss(109)
+        );
+        remember(&state, &signature, first, &primary_null()).await;
+        assert_eq!(absence(&state, &signature, DISK_SPAN).await, TxAbsence::Hit);
     }
 }

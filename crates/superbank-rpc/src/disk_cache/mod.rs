@@ -185,6 +185,15 @@ pub(crate) enum DiskTransactionResult {
     Unavailable,
 }
 
+/// A local getTransaction result and, when the read found no position in one contiguous
+/// covered span, that span `(floor, tip)`.
+#[derive(Debug)]
+pub(crate) struct DiskTransactionLookup {
+    pub(crate) result: DiskTransactionResult,
+    #[cfg_attr(not(feature = "grpc-head-cache"), allow(dead_code))]
+    pub(crate) absent_span: Option<(u64, u64)>,
+}
+
 #[derive(Debug)]
 pub(crate) enum DiskBlockResult {
     Found(Box<StoredBlockPayload>),

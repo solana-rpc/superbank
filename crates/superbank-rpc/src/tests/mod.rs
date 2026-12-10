@@ -197,6 +197,7 @@ fn test_state_with_token_owner_activity_available(available: bool) -> Arc<AppSta
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         #[cfg(feature = "grpc-head-cache")]
         head_cache: None,
         #[cfg(feature = "grpc-head-cache")]
@@ -312,6 +313,7 @@ pub(crate) fn test_state_with_clickhouse_url(clickhouse_url: &str) -> Arc<AppSta
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         #[cfg(feature = "grpc-head-cache")]
         head_cache: None,
         #[cfg(feature = "grpc-head-cache")]
@@ -381,6 +383,7 @@ async fn test_state_with_clickhouse_cached_signature_slot(
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         #[cfg(feature = "grpc-head-cache")]
         head_cache: None,
         #[cfg(feature = "grpc-head-cache")]
@@ -442,6 +445,7 @@ fn test_state_with_head_cache(head_cache: Arc<HeadCache>) -> Arc<AppState> {
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         head_cache: Some(head_cache),
         recent_block_responses: crate::recent_block_responses::RecentBlockResponses::new(0),
         #[cfg(feature = "disk-cache")]
@@ -504,6 +508,7 @@ fn test_state_with_head_cache_and_clickhouse_url(
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         head_cache: Some(head_cache),
         recent_block_responses: crate::recent_block_responses::RecentBlockResponses::new(0),
         #[cfg(feature = "disk-cache")]
@@ -573,6 +578,7 @@ async fn test_state_with_head_cache_and_cached_signature_slot(
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         head_cache: Some(head_cache),
         recent_block_responses: crate::recent_block_responses::RecentBlockResponses::new(0),
         #[cfg(feature = "disk-cache")]

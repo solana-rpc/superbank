@@ -401,6 +401,11 @@ fn transaction_outcome(
         ),
     }
 }
+/// Miss reasons that found no position anywhere in the searched span. A probe that meets a
+/// position outside coverage also reports `probe_empty`, so that reason proves nothing.
+fn proves_no_position(reason: &str) -> bool {
+    matches!(reason, tx_reason::BLOOM_ABSENT | tx_reason::SPAN_EMPTY)
+}
 /// Budget for one local getTransaction attempt. It never exceeds the shared
 /// read timeout, so other reads keep their full budget.
 fn get_tx_budget(cfg: &super::DiskCacheConfig) -> std::time::Duration {
@@ -433,6 +438,23 @@ fn gated_reason(reason: &'static str, gated: bool) -> &'static str {
         reason
     }
 }
+struct TransactionCoverage {
+    span: Option<(u64, u64)>,
+    contiguous: bool,
+    covered_slot: Option<u64>,
+}
+
+impl TransactionCoverage {
+    fn new(coverage: &super::coverage::CoverageMap, retained: u64, pin: Option<u64>) -> Self {
+        let span = coverage.covered_span();
+        Self {
+            span,
+            contiguous: span.is_some() && span == coverage.contiguous_tip_span(),
+            covered_slot: pin.filter(|slot| *slot >= retained && coverage.contains(*slot)),
+        }
+    }
+}
+
 impl DiskCache {
     fn read(&self) -> Option<Read> {
         self.ready().then(|| {
@@ -602,7 +624,14 @@ impl DiskCache {
     }
     /// Newest-first candidate partitions, fixed when the search begins.
     fn position_candidates(&self, signature: &Signature) -> Option<SignatureCandidates> {
-        let (floor, tip) = self.key_span()?;
+        self.position_candidates_in(self.key_span(), signature)
+    }
+    fn position_candidates_in(
+        &self,
+        span: Option<(u64, u64)>,
+        signature: &Signature,
+    ) -> Option<SignatureCandidates> {
+        let (floor, tip) = span?;
         let candidates = self.signature_candidates(floor, tip, signature);
         (!candidates.partitions.is_empty()).then_some(candidates)
     }
@@ -661,19 +690,36 @@ impl DiskCache {
         )
         .await
     }
+    #[cfg(test)]
     pub(crate) async fn get_tx(
         &self,
         signature: Signature,
         requested_slot: Option<u64>,
     ) -> DiskTransactionResult {
+        self.get_tx_detailed(signature, requested_slot).await.result
+    }
+    /// The local getTransaction read, with the span a miss proved free of any position.
+    pub(crate) async fn get_tx_detailed(
+        &self,
+        signature: Signature,
+        requested_slot: Option<u64>,
+    ) -> super::DiskTransactionLookup {
         let Some((read, gated)) = self.get_tx_read() else {
             crate::metrics::disk_cache_get_tx_reason(tx_reason::NOT_READY);
-            return DiskTransactionResult::Unavailable;
+            return super::DiskTransactionLookup {
+                result: DiskTransactionResult::Unavailable,
+                absent_span: None,
+            };
         };
+        let coverage = TransactionCoverage::new(
+            &self.inner.coverage.read().expect("coverage lock"),
+            self.min_retained_slot(),
+            requested_slot,
+        );
         let started = Instant::now();
         let result = tokio::time::timeout_at(
             read.deadline,
-            self.read_transaction(signature, requested_slot, &read),
+            self.read_transaction(signature, &coverage, &read),
         )
         .await;
         let (value, outcome, reason) =
@@ -685,19 +731,24 @@ impl DiskCache {
         crate::metrics::disk_cache_read("get_tx", outcome);
         crate::metrics::disk_cache_key_seconds("get_tx", outcome, elapsed);
         crate::metrics::disk_cache_get_tx_reason(reason);
-        value
+        let absent_span = (coverage.contiguous && proves_no_position(reason))
+            .then_some(coverage.span)
+            .flatten()
+            .map(|(floor, tip)| (floor.max(self.min_retained_slot()), tip));
+        super::DiskTransactionLookup {
+            result: value,
+            absent_span,
+        }
     }
 
     async fn read_transaction(
         &self,
         signature: Signature,
-        requested_slot: Option<u64>,
+        coverage: &TransactionCoverage,
         read: &Read,
     ) -> ProcessingResult<(DiskTransactionResult, &'static str)> {
-        // Appends need not invalidate the epoch. A slot published after the
-        // signature search began cannot turn that earlier miss into proof.
-        let covered_slot = requested_slot.filter(|slot| self.covers_slot(*slot));
-        let candidates = self.position_candidates(&signature);
+        let covered_slot = coverage.covered_slot;
+        let candidates = self.position_candidates_in(coverage.span, &signature);
         if let Some(candidates) = &candidates {
             // DISK_CACHE_FUSED_GET_TX=false: the two-step lookup alone, as before the fused read.
             if !self.inner.cfg.fused_get_tx {
@@ -1361,6 +1412,44 @@ mod window_tests {
 
     fn covered(_: u64) -> bool {
         true
+    }
+
+    #[test]
+    fn pinned_absence_is_limited_to_the_searched_coverage() {
+        let mut coverage = super::super::coverage::CoverageMap::new();
+        coverage.insert_range(90, 99);
+        let read = TransactionCoverage::new(&coverage, 90, Some(100));
+        coverage.insert(100);
+        assert_eq!(read.span, Some((90, 99)));
+        assert_eq!(read.covered_slot, None);
+        assert_eq!(
+            TransactionCoverage::new(&coverage, 90, Some(100)).covered_slot,
+            Some(100)
+        );
+        assert_eq!(
+            TransactionCoverage::new(&coverage, 91, Some(90)).covered_slot,
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_miss_without_any_position_proves_a_span() {
+        assert!(proves_no_position(tx_reason::BLOOM_ABSENT));
+        assert!(proves_no_position(tx_reason::SPAN_EMPTY));
+        for reason in [
+            tx_reason::FOUND,
+            tx_reason::FOUND_REVALIDATED,
+            tx_reason::ABSENT,
+            tx_reason::PROBE_EMPTY,
+            tx_reason::INDEX_WITHOUT_PAYLOAD,
+            tx_reason::INVALIDATED,
+            tx_reason::NOT_READY,
+            tx_reason::TIMEOUT,
+            tx_reason::UNKNOWN_TIMEOUT,
+            tx_reason::ERROR,
+        ] {
+            assert!(!proves_no_position(reason), "{reason}");
+        }
     }
 
     #[test]

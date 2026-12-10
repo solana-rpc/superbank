@@ -65,6 +65,12 @@ pub(crate) struct AppState {
         allow(dead_code)
     )]
     pub(crate) status_history_cache: StatusHistoryCache,
+    /// Primary null answers for unpinned getTransaction requests (disabled unless sized).
+    #[cfg_attr(
+        not(all(feature = "disk-cache", feature = "grpc-head-cache")),
+        allow(dead_code)
+    )]
+    pub(crate) transaction_history_cache: StatusHistoryCache,
     pub(crate) epoch_schedule: EpochSchedule,
     #[cfg(feature = "grpc-head-cache")]
     pub(crate) head_cache: Option<Arc<HeadCache>>,

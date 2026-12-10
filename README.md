@@ -214,6 +214,8 @@ Writes and native TCP reads retain
 their existing behavior. Use `rbx2` for RBX2 or an empty value for standalone ClickHouse. See the
 [RPC configuration and cancellation requirements](crates/superbank-rpc/README.md#http-select-lifetime-and-cancellation).
 
+`GET_TRANSACTION_HISTORY_CACHE_ENTRIES` (default `0`, off) remembers a `null` primary answer to an unpinned `getTransaction`. A repeat request then skips the primary while the head cache and the disk cache prove that the transaction has not landed. `GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES` (default 64 MiB) and `GET_TRANSACTION_HISTORY_CACHE_TTL_SECS` (default `300`) bound it. It needs both the `grpc-head-cache` and `disk-cache` features. See the [getTransaction absence cache](crates/superbank-rpc/README.md#primary-gettransaction-absence-cache).
+
 - `superbank` supports YAML config, CLI flags, and environment variables.
   Precedence is: flags > env > config file > defaults.
   See `crates/superbank/README.md` and `superbank.example.yaml`.

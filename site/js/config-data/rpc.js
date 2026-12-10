@@ -206,6 +206,30 @@ export default {
           text: 'Records of at most this size, as the primary record cache weighs them, hydrate on the async worker without a hydration permit. Response bytes are unchanged. Zero disables it.',
           relations: [{ type: 'see', to: 'HYDRATION_CPU_CONCURRENCY' }],
         }),
+        opt('GET_TRANSACTION_HISTORY_CACHE_ENTRIES', {
+          type: 'u64',
+          default: '0',
+          text: 'Signatures whose null primary answer to an unpinned `getTransaction` is remembered, so a repeat request can skip the primary. Zero disables it. It uses the same proof as the signature-status history cache, so it takes effect only with both caches running and `HEAD_CACHE_RETAIN_SLOTS` above the disk cache lag (startup warns below 256).',
+          requires: ['feature:grpc-head-cache', 'feature:disk-cache'],
+          relations: [
+            { type: 'see', to: 'SIGNATURE_STATUS_HISTORY_CACHE_ENTRIES' },
+            { type: 'see', to: 'HEAD_CACHE_RETAIN_SLOTS' },
+          ],
+        }),
+        opt('GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES', {
+          type: 'u64 (bytes)',
+          default: '67108864',
+          text: 'Memory bound for the getTransaction absence cache, budgeted at about 384 bytes per entry.',
+          requires: ['feature:grpc-head-cache', 'feature:disk-cache'],
+          relations: [{ type: 'see', to: 'GET_TRANSACTION_HISTORY_CACHE_ENTRIES' }],
+        }),
+        opt('GET_TRANSACTION_HISTORY_CACHE_TTL_SECS', {
+          type: 'u64 (seconds, 1–300)',
+          default: '300',
+          text: 'How long a null primary `getTransaction` answer may skip the primary.',
+          requires: ['feature:grpc-head-cache', 'feature:disk-cache'],
+          relations: [{ type: 'see', to: 'GET_TRANSACTION_HISTORY_CACHE_ENTRIES' }],
+        }),
         envOnly('SIGNATURE_SLOT_CACHE_SIZE', CACHE, {
           type: 'usize',
           default: '50000',
