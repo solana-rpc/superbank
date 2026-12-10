@@ -9,6 +9,9 @@
 # primary fallback (capped at DISK_CACHE_QUERY_TIMEOUT_MS).
 # DISK_CACHE_GET_TX_UNKNOWN_TIMEOUT_MS=150 replaces it while the signature index is
 # being rebuilt (more than 4 unknown partitions, e.g. after a restart).
+# DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS=600 and DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES=67108864
+# bound the in-memory cache of primary getSignaturesForAddress pages below the local
+# coverage floor (GSFA_RACE_PRIMARY=false only); 0 for either disables it.
 #
 # The AG_GENESIS_CERT_RPC_* certificate source settings are CLI/env only.
 # See crates/superbank-rpc/README.md.

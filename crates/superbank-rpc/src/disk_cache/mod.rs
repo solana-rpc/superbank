@@ -30,6 +30,7 @@ use crate::solana_sdk;
 pub(crate) mod block_index;
 pub(crate) mod coverage;
 pub(crate) mod filler;
+pub(crate) mod gsfa_below_floor;
 // Used by the head-cache getSignaturesForAddress path only.
 #[cfg_attr(not(feature = "grpc-head-cache"), allow(dead_code))]
 pub(crate) mod gsfa_watermark;
@@ -108,6 +109,9 @@ pub(crate) struct DiskCacheConfig {
     /// getSignaturesForAddress empty-address watermark TTL; zero disables it.
     pub(crate) gsfa_empty_watermark_ttl: Duration,
     pub(crate) gsfa_empty_watermark_max_entries: usize,
+    /// Serial getSignaturesForAddress below-floor page cache; a zero TTL or byte cap disables it.
+    pub(crate) gsfa_below_floor_ttl: Duration,
+    pub(crate) gsfa_below_floor_max_bytes: u64,
     pub(crate) schema_check_interval: Duration,
     pub(crate) memory_blocks_metadata: bool,
     pub(crate) memory_retain_slots: Option<u64>,
@@ -291,6 +295,7 @@ pub(crate) struct DiskCacheInner {
     ready: AtomicBool,
     #[cfg_attr(not(feature = "grpc-head-cache"), allow(dead_code))]
     gsfa_watermarks: gsfa_watermark::GsfaWatermarks,
+    gsfa_below_floor: gsfa_below_floor::GsfaBelowFloorCache,
 }
 
 impl DiskCache {
@@ -326,6 +331,7 @@ impl DiskCache {
                 min_retained: AtomicU64::new(0),
                 ready: AtomicBool::new(true),
                 gsfa_watermarks: gsfa_watermark::GsfaWatermarks::new(Duration::ZERO, 1),
+                gsfa_below_floor: gsfa_below_floor::GsfaBelowFloorCache::new(Duration::ZERO, 0),
             }),
         }
     }
@@ -420,8 +426,13 @@ impl DiskCache {
             cfg.gsfa_empty_watermark_ttl,
             cfg.gsfa_empty_watermark_max_entries,
         );
+        let gsfa_below_floor = gsfa_below_floor::GsfaBelowFloorCache::new(
+            cfg.gsfa_below_floor_ttl,
+            cfg.gsfa_below_floor_max_bytes,
+        );
         let inner = Arc::new(DiskCacheInner {
             gsfa_watermarks,
+            gsfa_below_floor,
             key_index,
             cfg,
             admin,
@@ -498,6 +509,11 @@ impl DiskCache {
     #[cfg_attr(not(feature = "grpc-head-cache"), allow(dead_code))]
     pub(crate) fn gsfa_watermarks(&self) -> &gsfa_watermark::GsfaWatermarks {
         &self.inner.gsfa_watermarks
+    }
+
+    /// Primary pages below the coverage floor for the serial getSignaturesForAddress path.
+    pub(crate) fn gsfa_below_floor(&self) -> &gsfa_below_floor::GsfaBelowFloorCache {
+        &self.inner.gsfa_below_floor
     }
 
     pub(crate) fn tip_span(&self) -> Option<(u64, u64)> {

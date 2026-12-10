@@ -5,7 +5,7 @@ use super::*;
 use crate::state::AppState;
 use serde_json::{Value, json};
 
-async fn body_for(state: Arc<AppState>, account: &str, options: Value) -> Value {
+pub(super) async fn body_for(state: Arc<AppState>, account: &str, options: Value) -> Value {
     let response = Box::pin(
         crate::handlers::signatures::handle_get_signatures_for_address(
             state,
@@ -157,7 +157,7 @@ async fn gsfa_inline_cursor_matches_the_separate_lookup() {
 }
 
 #[cfg(feature = "grpc-head-cache")]
-fn proven_head(from: u64, to: u64) -> Arc<crate::head_cache::HeadCache> {
+pub(super) fn proven_head(from: u64, to: u64) -> Arc<crate::head_cache::HeadCache> {
     use crate::head_cache::coverage::Link;
     use solana_commitment_config::CommitmentLevel;
     let head = Arc::new(crate::head_cache::HeadCache::new(1_000_000, 1000));
