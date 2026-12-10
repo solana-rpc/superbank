@@ -401,6 +401,11 @@ fn transaction_outcome(
         ),
     }
 }
+/// Miss reasons that found no position anywhere in the searched span. A probe that meets a
+/// position outside coverage also reports `probe_empty`, so that reason proves nothing.
+fn proves_no_position(reason: &str) -> bool {
+    matches!(reason, tx_reason::BLOOM_ABSENT | tx_reason::SPAN_EMPTY)
+}
 /// Budget for one local getTransaction attempt. It never exceeds the shared
 /// read timeout, so other reads keep their full budget.
 fn get_tx_budget(cfg: &super::DiskCacheConfig) -> std::time::Duration {
@@ -602,7 +607,14 @@ impl DiskCache {
     }
     /// Newest-first candidate partitions, fixed when the search begins.
     fn position_candidates(&self, signature: &Signature) -> Option<SignatureCandidates> {
-        let (floor, tip) = self.key_span()?;
+        self.position_candidates_in(self.key_span(), signature)
+    }
+    fn position_candidates_in(
+        &self,
+        span: Option<(u64, u64)>,
+        signature: &Signature,
+    ) -> Option<SignatureCandidates> {
+        let (floor, tip) = span?;
         let candidates = self.signature_candidates(floor, tip, signature);
         (!candidates.partitions.is_empty()).then_some(candidates)
     }
@@ -661,19 +673,40 @@ impl DiskCache {
         )
         .await
     }
+    #[cfg(test)]
     pub(crate) async fn get_tx(
         &self,
         signature: Signature,
         requested_slot: Option<u64>,
     ) -> DiskTransactionResult {
+        self.get_tx_detailed(signature, requested_slot).await.result
+    }
+    /// The local getTransaction read, with the span a miss proved free of any position.
+    pub(crate) async fn get_tx_detailed(
+        &self,
+        signature: Signature,
+        requested_slot: Option<u64>,
+    ) -> super::DiskTransactionLookup {
         let Some((read, gated)) = self.get_tx_read() else {
             crate::metrics::disk_cache_get_tx_reason(tx_reason::NOT_READY);
-            return DiskTransactionResult::Unavailable;
+            return super::DiskTransactionLookup {
+                result: DiskTransactionResult::Unavailable,
+                absent_span: None,
+            };
+        };
+        // One coverage sample bounds both the search and what its miss proves.
+        let (span, contiguous) = {
+            let coverage = self.inner.coverage.read().expect("coverage lock");
+            let span = coverage.covered_span();
+            (
+                span,
+                span.is_some() && span == coverage.contiguous_tip_span(),
+            )
         };
         let started = Instant::now();
         let result = tokio::time::timeout_at(
             read.deadline,
-            self.read_transaction(signature, requested_slot, &read),
+            self.read_transaction(signature, requested_slot, span, &read),
         )
         .await;
         let (value, outcome, reason) =
@@ -685,19 +718,27 @@ impl DiskCache {
         crate::metrics::disk_cache_read("get_tx", outcome);
         crate::metrics::disk_cache_key_seconds("get_tx", outcome, elapsed);
         crate::metrics::disk_cache_get_tx_reason(reason);
-        value
+        let absent_span = (contiguous && proves_no_position(reason))
+            .then_some(span)
+            .flatten()
+            .map(|(floor, tip)| (floor.max(self.min_retained_slot()), tip));
+        super::DiskTransactionLookup {
+            result: value,
+            absent_span,
+        }
     }
 
     async fn read_transaction(
         &self,
         signature: Signature,
         requested_slot: Option<u64>,
+        span: Option<(u64, u64)>,
         read: &Read,
     ) -> ProcessingResult<(DiskTransactionResult, &'static str)> {
         // Appends need not invalidate the epoch. A slot published after the
         // signature search began cannot turn that earlier miss into proof.
         let covered_slot = requested_slot.filter(|slot| self.covers_slot(*slot));
-        let candidates = self.position_candidates(&signature);
+        let candidates = self.position_candidates_in(span, &signature);
         if let Some(candidates) = &candidates {
             // DISK_CACHE_FUSED_GET_TX=false: the two-step lookup alone, as before the fused read.
             if !self.inner.cfg.fused_get_tx {
@@ -1361,6 +1402,26 @@ mod window_tests {
 
     fn covered(_: u64) -> bool {
         true
+    }
+
+    #[test]
+    fn only_a_miss_without_any_position_proves_a_span() {
+        assert!(proves_no_position(tx_reason::BLOOM_ABSENT));
+        assert!(proves_no_position(tx_reason::SPAN_EMPTY));
+        for reason in [
+            tx_reason::FOUND,
+            tx_reason::FOUND_REVALIDATED,
+            tx_reason::ABSENT,
+            tx_reason::PROBE_EMPTY,
+            tx_reason::INDEX_WITHOUT_PAYLOAD,
+            tx_reason::INVALIDATED,
+            tx_reason::NOT_READY,
+            tx_reason::TIMEOUT,
+            tx_reason::UNKNOWN_TIMEOUT,
+            tx_reason::ERROR,
+        ] {
+            assert!(!proves_no_position(reason), "{reason}");
+        }
     }
 
     #[test]

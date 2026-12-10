@@ -1462,3 +1462,6 @@ mod status_span;
 
 #[cfg(feature = "grpc-head-cache")]
 mod status_history;
+
+#[cfg(feature = "grpc-head-cache")]
+mod transaction_history;

@@ -507,6 +507,12 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
     ) {
         warn!("SIGNATURE_STATUS_HISTORY_CACHE_ENTRIES > 0 but {reason}");
     }
+    if let Some(reason) = inert_status_history_cache(
+        args.get_transaction_history_cache_entries,
+        status_history_tiers,
+    ) {
+        warn!("GET_TRANSACTION_HISTORY_CACHE_ENTRIES > 0 but {reason}");
+    }
 
     let state = Arc::new(AppState {
         ag_genesis_cert,
@@ -550,6 +556,11 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
             args.signature_status_history_cache_entries,
             args.signature_status_history_cache_max_bytes,
             Duration::from_secs(args.signature_status_history_cache_ttl_secs),
+        ),
+        transaction_history_cache: StatusHistoryCache::new(
+            args.get_transaction_history_cache_entries,
+            args.get_transaction_history_cache_max_bytes,
+            Duration::from_secs(args.get_transaction_history_cache_ttl_secs),
         ),
         #[cfg(feature = "grpc-head-cache")]
         head_cache,

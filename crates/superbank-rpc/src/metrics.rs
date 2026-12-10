@@ -784,6 +784,7 @@ pub struct Metrics {
     #[cfg(feature = "disk-cache")]
     transactions_for_address_block_time_slot_bounds: Family<OperationOutcomeLabels, Counter>,
     signature_status_history_cache: Family<OperationOutcomeLabels, Counter>,
+    get_transaction_history_cache: Family<OperationOutcomeLabels, Counter>,
     get_block_response_cache_entries: Gauge,
     get_block_response_cache_weighted_bytes: Gauge,
     get_block_response_cache_max_bytes: Gauge,
@@ -997,6 +998,7 @@ impl Metrics {
         #[cfg(feature = "disk-cache")]
         let transactions_for_address_block_time_slot_bounds = Family::default();
         let signature_status_history_cache = Family::default();
+        let get_transaction_history_cache = Family::default();
         let get_block_response_cache_entries = Gauge::default();
         let get_block_response_cache_weighted_bytes = Gauge::default();
         let get_block_response_cache_max_bytes = Gauge::default();
@@ -1294,6 +1296,11 @@ impl Metrics {
             "rpc_signature_status_history_cache",
             "getSignatureStatuses history-search absence cache outcomes (per signature)",
             signature_status_history_cache.clone(),
+        );
+        registry.register(
+            "rpc_get_transaction_history_cache",
+            "getTransaction absence cache outcomes (per unpinned request)",
+            get_transaction_history_cache.clone(),
         );
         registry.register(
             "get_block_response_cache_access",
@@ -1878,6 +1885,7 @@ impl Metrics {
             #[cfg(feature = "disk-cache")]
             transactions_for_address_block_time_slot_bounds,
             signature_status_history_cache,
+            get_transaction_history_cache,
             get_block_response_cache_entries,
             get_block_response_cache_weighted_bytes,
             get_block_response_cache_max_bytes,
@@ -2288,6 +2296,17 @@ impl Metrics {
         self.signature_status_history_cache
             .get_or_create(&labels)
             .inc_by(count);
+    }
+
+    #[cfg_attr(
+        not(all(feature = "disk-cache", feature = "grpc-head-cache")),
+        allow(dead_code)
+    )]
+    pub fn get_transaction_history_cache(&self, outcome: &'static str) {
+        let labels = Self::current_operation_outcome_labels("get_transaction", outcome);
+        self.get_transaction_history_cache
+            .get_or_create(&labels)
+            .inc();
     }
 
     pub fn get_block_response_cache_access(&self, outcome: &'static str) {
@@ -2797,6 +2816,14 @@ pub(crate) fn signature_status_history_cache(outcome: &'static str, count: u64) 
     if count > 0 {
         metrics().signature_status_history_cache(outcome, count);
     }
+}
+
+#[cfg_attr(
+    not(all(feature = "disk-cache", feature = "grpc-head-cache")),
+    allow(dead_code)
+)]
+pub(crate) fn get_transaction_history_cache(outcome: &'static str) {
+    metrics().get_transaction_history_cache(outcome);
 }
 
 pub(crate) fn get_block_response_cache_access(outcome: &'static str) {
