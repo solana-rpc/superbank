@@ -612,10 +612,12 @@ fn clamp_before_to_floor(before: Option<SlotBoundary>, floor: u64) -> SlotBounda
 /// the primary is asked only for the remainder strictly below the coverage floor. The
 /// returned page may therefore be a short one whose rows the caller merges.
 #[cfg(feature = "disk-cache")]
+#[allow(clippy::too_many_arguments)]
 async fn serial_gsfa_page(
     state: &AppState,
     route: &mut RouteMetric,
     local: impl std::future::Future<Output = Option<crate::disk_cache::DiskGsfaPage>>,
+    below_floor: &crate::disk_cache::gsfa_below_floor::GsfaBelowFloorCache,
     address: &str,
     limit: u64,
     before: Option<SlotBoundary>,
@@ -626,7 +628,7 @@ async fn serial_gsfa_page(
     Option<crate::disk_cache::DiskGsfaPage>,
 )> {
     let disk_page = local.await;
-    let (clickhouse_before, clickhouse_limit) = match disk_page.as_ref() {
+    let (clickhouse_before, clickhouse_limit, below_floor_key) = match disk_page.as_ref() {
         Some(page) if !page.reached_floor => {
             return Ok((
                 Vec::new(),
@@ -634,12 +636,26 @@ async fn serial_gsfa_page(
                 disk_page,
             ));
         }
-        Some(page) => (
-            Some(clamp_before_to_floor(before, page.floor)),
-            limit - page.records.len() as u64,
-        ),
-        None => (before, limit),
+        Some(page) => {
+            let clamped = clamp_before_to_floor(before, page.floor);
+            // The hot fan-out drops duplicate rows, so its page can be short while older rows remain.
+            let key = Pubkey::from_str(address)
+                .ok()
+                .filter(|address| !state.clickhouse.should_use_gsfa_hot_fanout(address))
+                .and_then(|address| {
+                    below_floor.key(address, (page.floor, page.tip), clamped, until)
+                });
+            (Some(clamped), limit - page.records.len() as u64, key)
+        }
+        None => (before, limit, None),
     };
+    let now = std::time::Instant::now();
+    if let Some(key) = below_floor_key.as_ref()
+        && let Some(records) = below_floor.get(key, clickhouse_limit, now).await
+    {
+        route.source_response_cache();
+        return Ok((records, crate::clickhouse::QueryTimings::zero(), disk_page));
+    }
     route.source_clickhouse();
     let (records, timings) = state
         .clickhouse
@@ -650,6 +666,12 @@ async fn serial_gsfa_page(
             until,
         )
         .await?;
+    // Only a successful primary answer reaches here; an error or timeout returned above.
+    if let Some(key) = below_floor_key {
+        below_floor
+            .insert(key, clickhouse_limit, &records, now)
+            .await;
+    }
     Ok((records, timings, disk_page))
 }
 
@@ -1408,6 +1430,7 @@ pub(crate) async fn handle_get_signatures_for_address(
                         &state,
                         &mut route,
                         local,
+                        disk.gsfa_below_floor(),
                         address,
                         limit,
                         before_boundary,
@@ -1768,6 +1791,7 @@ pub(crate) async fn handle_get_signatures_for_address(
                     &state,
                     &mut route,
                     local,
+                    disk.gsfa_below_floor(),
                     address,
                     limit,
                     before_boundary,
@@ -1900,6 +1924,126 @@ pub(crate) async fn handle_get_signatures_for_address(
     let mut resp = json_rpc_success_response(id, signature_infos);
     add_downstream_header(&mut resp, &timings);
     Ok(resp)
+}
+
+#[cfg(all(test, feature = "disk-cache"))]
+mod below_floor_tests {
+    use super::*;
+    use crate::disk_cache::DiskGsfaPage;
+    use crate::disk_cache::gsfa_below_floor::GsfaBelowFloorCache;
+    use std::time::{Duration, Instant};
+
+    const FLOOR: u64 = 1_000_000;
+    const TIP: u64 = 1_400_000;
+
+    /// A local page with no rows that reached the coverage floor.
+    fn short_local_page() -> Option<DiskGsfaPage> {
+        Some(DiskGsfaPage {
+            records: Vec::new(),
+            reached_floor: true,
+            reached_tip: false,
+            floor: FLOOR,
+            tip: TIP,
+        })
+    }
+
+    #[tokio::test]
+    async fn hot_fanout_neither_reads_nor_writes_below_floor_pages() {
+        let mut state = crate::tests::test_state_with_clickhouse_url("http://127.0.0.1:1");
+        let address = Pubkey::new_from_array([7; 32]);
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .clickhouse
+            .set_hot_fanout_for_tests(address);
+        let cache = GsfaBelowFloorCache::new(Duration::from_secs(60), 1 << 20);
+        let key = cache
+            .key(address, (FLOOR, TIP), SlotBoundary::Slot(FLOOR), None)
+            .unwrap();
+        let address_str = address.to_string();
+        for seeded in [false, true] {
+            if seeded {
+                let row = SignatureRecord {
+                    signature: "cached".to_owned(),
+                    slot: FLOOR - 1,
+                    slot_idx: 0,
+                    err: None,
+                    memo: None,
+                    block_time: None,
+                };
+                cache.insert(key, 1, &[row], Instant::now()).await;
+            }
+            let mut route = RouteMetric::for_state("getSignaturesForAddress", &state);
+            let (rows, _, _) = serial_gsfa_page(
+                &state,
+                &mut route,
+                async { short_local_page() },
+                &cache,
+                &address_str,
+                1,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(rows.is_empty(), "the empty fan-out answered");
+            let cached = cache.get(&key, 1, Instant::now()).await;
+            assert_eq!(cached.as_ref().map(Vec::len), seeded.then_some(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn primary_error_is_not_cached_and_a_hit_skips_the_primary() {
+        // The primary is unreachable, so only a cached page can answer.
+        let state = crate::tests::test_state_with_clickhouse_url("http://127.0.0.1:1");
+        let cache = GsfaBelowFloorCache::new(Duration::from_secs(60), 1 << 20);
+        let address = Pubkey::new_from_array([3; 32]);
+        let address_str = address.to_string();
+        let mut route = RouteMetric::for_state("getSignaturesForAddress", &state);
+        let failed = serial_gsfa_page(
+            &state,
+            &mut route,
+            async { short_local_page() },
+            &cache,
+            &address_str,
+            1,
+            None,
+            None,
+        )
+        .await;
+        assert!(failed.is_err());
+        let key = cache
+            .key(address, (FLOOR, TIP), SlotBoundary::Slot(FLOOR), None)
+            .expect("enabled cache");
+        assert!(
+            cache.get(&key, 1, Instant::now()).await.is_none(),
+            "an error is never cached"
+        );
+
+        let row = SignatureRecord {
+            signature: "below-floor".to_string(),
+            slot: FLOOR - 1,
+            slot_idx: 0,
+            err: None,
+            memo: None,
+            block_time: None,
+        };
+        cache.insert(key, 1, &[row], Instant::now()).await;
+        let (records, _, local) = serial_gsfa_page(
+            &state,
+            &mut route,
+            async { short_local_page() },
+            &cache,
+            &address_str,
+            1,
+            None,
+            None,
+        )
+        .await
+        .expect("served from the cache");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].signature, "below-floor");
+        assert!(local.is_some_and(|page| page.reached_floor));
+    }
 }
 
 #[cfg(all(test, feature = "disk-cache", feature = "grpc-head-cache"))]

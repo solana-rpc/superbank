@@ -747,6 +747,17 @@ are counted in `superbank_disk_cache_reads_total{operation="gsfa_empty_watermark
 `complete`, `floor_gap`, `head_unproven`, `local_unavailable`). The plain (no head cache) path never
 uses it, because nothing proves the slots above the local tip.
 
+With `GSFA_RACE_PRIMARY=false`, a local page that reaches the coverage floor with fewer than `limit` rows asks the source for the remainder below the floor. This serial path keeps that source page in memory:
+
+- Key: the address, the coverage floor, the `before` bound clamped to the floor, and the `until` bound. The source page does not depend on `commitment` or `minContextSlot`.
+- A page with fewer rows than its query limit holds every older row, so it answers any remainder limit. A full page answers a remainder limit up to its own size. A larger limit queries the source and replaces the entry.
+- Rows below the floor are finalized, so an entry stays valid while the floor stays the same. A floor move changes the key. `DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS` (default `600`) bounds how long a source backfill below the floor stays unseen.
+- Only a successful source page is stored, never an error or a timeout. The cache is not used when the local window (`tip - floor`) is narrower than the 4,500-slot replica-lag margin of the watermark, or when `CLICKHOUSE_GSFA_FALLBACK_TRANSACTIONS` is set. A hot address on the shard fan-out is not cached, because the fan-out drops duplicate rows and a short page does not prove that no older rows exist.
+- `DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES` (default 64 MiB, about 200 bytes per row, plus about 1.35 KB for a custom instruction error) bounds memory. `0` for either setting disables the cache.
+- A hit labels the route `source="response_cache"`, not `clickhouse`, and records no source timings. A hit with no rows keeps the local or head label. `superbank_disk_cache_reads_total{operation="gsfa_below_floor"}` counts `hit` and `miss`.
+
+The race path (`GSFA_RACE_PRIMARY=true`) asks the source for the full page and does not use this cache.
+
 `getSignatureStatuses` batches read their candidate
 partitions the same way, in one query over the candidates' slot range, while that range costs at
 most 1,024 signature-partition lookups or four times the lookups of per-partition queries (after a
@@ -969,6 +980,8 @@ Configuration:
 | `--disk-cache-address-query-timeout-ms` | `DISK_CACHE_ADDRESS_QUERY_TIMEOUT_MS` | `100` | Shared address-request cache budget in milliseconds; includes cursors, scans and full hydration. Positive integer. |
 | `--disk-cache-gsfa-empty-watermark-ttl-secs` | `DISK_CACHE_GSFA_EMPTY_WATERMARK_TTL_SECS` | `0` | TTL of the `getSignaturesForAddress` empty-address watermark; `0` disables it. Needs the head cache. See the disk-cache section. |
 | `--disk-cache-gsfa-empty-watermark-max-entries` | `DISK_CACHE_GSFA_EMPTY_WATERMARK_MAX_ENTRIES` | `100000` | Addresses kept in the watermark cache (about 128 bytes each), range 1–10,000,000. |
+| `--disk-cache-gsfa-below-floor-ttl-secs` | `DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS` | `600` | TTL of the serial `getSignaturesForAddress` cache of primary pages below the coverage floor, range 0–86,400; `0` disables it. Applies only with `GSFA_RACE_PRIMARY=false`. See the disk-cache section. |
+| `--disk-cache-gsfa-below-floor-max-bytes` | `DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES` | `67108864` | Byte cap of that below-floor page cache (about 200 bytes per row, plus the transaction error when present); `0` disables it. |
 | `--disk-cache-key-index-max-memory-bytes` | `DISK_CACHE_KEY_INDEX_MAX_MEMORY_BYTES` | `4294967296` | In-process partition membership budget, including builder buffers and metadata; minimum 64 MiB. Separate from ClickHouse and the historical block index. |
 | `--disk-cache-query-concurrency` | `DISK_CACHE_QUERY_CONCURRENCY` | `8` | Concurrent local interactive queries, range 1–64. |
 | `--disk-cache-background-query-concurrency` | `DISK_CACHE_BACKGROUND_QUERY_CONCURRENCY` | min(query concurrency, 8) | Concurrent local background reads (coverage reloads, fill count validation, signature-membership scans), range 1–64. A separate lane from interactive queries; the default does not grow when query concurrency is raised above 8. Index builds keep their own single-reader lanes. |

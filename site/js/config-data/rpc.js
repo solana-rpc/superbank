@@ -795,6 +795,18 @@ export default {
           text: 'Addresses kept in that watermark cache, about 128 bytes each.',
           relations: [{ type: 'see', to: 'DISK_CACHE_GSFA_EMPTY_WATERMARK_TTL_SECS' }],
         }),
+        opt('DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS', {
+          type: 'u64 (seconds, 0–86400)',
+          default: '600',
+          text: "How long the serial `getSignaturesForAddress` path keeps the primary's page below the local coverage floor. An entry also ends when the floor moves. The TTL bounds how long a primary backfill below the floor stays unseen. Zero disables the cache.",
+          relations: [{ type: 'see', to: 'GSFA_RACE_PRIMARY' }],
+        }),
+        opt('DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES', {
+          type: 'u64 (bytes)',
+          default: '67108864',
+          text: 'Byte cap of that below-floor page cache, about 200 bytes per row plus the transaction error when present. Zero disables the cache.',
+          relations: [{ type: 'see', to: 'DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS' }],
+        }),
       ],
     },
     {

@@ -957,6 +957,8 @@ async fn start_disk_cache(
             args.disk_cache_gsfa_empty_watermark_ttl_secs,
         ),
         gsfa_empty_watermark_max_entries: args.disk_cache_gsfa_empty_watermark_max_entries as usize,
+        gsfa_below_floor_ttl: Duration::from_secs(args.disk_cache_gsfa_below_floor_ttl_secs),
+        gsfa_below_floor_max_bytes: args.disk_cache_gsfa_below_floor_max_bytes,
         schema_check_interval: Duration::from_secs(args.disk_cache_schema_check_interval_secs),
         memory_blocks_metadata,
         memory_retain_slots: args.disk_cache_memory_retain_slots,

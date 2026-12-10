@@ -206,7 +206,7 @@ pub struct TransactionsForAddressQuery {
     pub token_accounts: TokenAccountsFilter,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SignatureRecord {
     pub signature: String,
     pub slot: u64,
@@ -218,13 +218,13 @@ pub struct SignatureRecord {
     pub block_time: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SignatureSlot {
     pub(crate) slot: u64,
     pub(crate) slot_idx: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SlotBoundary {
     Position(SignatureSlot),
     Slot(u64),

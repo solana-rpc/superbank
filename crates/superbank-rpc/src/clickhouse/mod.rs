@@ -56,6 +56,8 @@ pub(crate) use util::transient_shard_local_error_reason;
 pub(crate) use util::extract_memo;
 #[cfg(feature = "disk-cache")]
 pub(crate) use util::parse_err_json;
+#[cfg(feature = "disk-cache")]
+pub(crate) use util::{GsfaFallbackMode, gsfa_fallback_mode};
 
 #[cfg(all(test, feature = "disk-cache"))]
 pub(crate) use local_transaction::build_fused_transaction_query;

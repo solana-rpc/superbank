@@ -8209,6 +8209,8 @@ async fn get_block_clickhouse_partial_payload_repair() {
                             address_query_timeout: Duration::from_millis(100),
                             gsfa_empty_watermark_ttl: Duration::ZERO,
                             gsfa_empty_watermark_max_entries: 1,
+                            gsfa_below_floor_ttl: Duration::ZERO,
+                            gsfa_below_floor_max_bytes: 0,
                             schema_check_interval: Duration::from_secs(60),
                             memory_blocks_metadata: false,
                             memory_retain_slots: None,

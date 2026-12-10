@@ -947,6 +947,26 @@ pub struct RpcConfig {
     pub(crate) disk_cache_gsfa_empty_watermark_max_entries: u64,
 
     #[cfg(feature = "disk-cache")]
+    /// Seconds the serial getSignaturesForAddress path (`GSFA_RACE_PRIMARY=false`) keeps a primary
+    /// page below the coverage floor. 0 disables the cache.
+    #[arg(
+        long,
+        env = "DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS",
+        default_value_t = 600,
+        value_parser = clap::value_parser!(u64).range(0..=86_400)
+    )]
+    pub(crate) disk_cache_gsfa_below_floor_ttl_secs: u64,
+
+    #[cfg(feature = "disk-cache")]
+    /// Byte cap of that below-floor page cache (about 200 bytes per row). 0 disables the cache.
+    #[arg(
+        long,
+        env = "DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES",
+        default_value_t = 64 * 1024 * 1024
+    )]
+    pub(crate) disk_cache_gsfa_below_floor_max_bytes: u64,
+
+    #[cfg(feature = "disk-cache")]
     /// Total partition routing index budget, including build buffers.
     #[arg(long, env = "DISK_CACHE_KEY_INDEX_MAX_MEMORY_BYTES", default_value_t = 4_294_967_296, value_parser = clap::value_parser!(u64).range(67_108_864..))]
     pub(crate) disk_cache_key_index_max_memory_bytes: u64,
@@ -1666,6 +1686,29 @@ mod config_tests {
         let cfg = RpcConfig::parse_from(["superbank-rpc"]);
         assert_eq!(cfg.disk_cache_gsfa_empty_watermark_ttl_secs, 600);
         assert_eq!(cfg.disk_cache_gsfa_empty_watermark_max_entries, 5000);
+    }
+
+    #[cfg(feature = "disk-cache")]
+    #[test]
+    fn gsfa_below_floor_defaults_and_env_parses() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.disk_cache_gsfa_below_floor_ttl_secs, 600);
+        assert_eq!(cfg.disk_cache_gsfa_below_floor_max_bytes, 67_108_864);
+
+        let _ttl = EnvVarGuard::set("DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS", "0");
+        let _max = EnvVarGuard::set("DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES", "1048576");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.disk_cache_gsfa_below_floor_ttl_secs, 0);
+        assert_eq!(cfg.disk_cache_gsfa_below_floor_max_bytes, 1_048_576);
+        assert!(
+            RpcConfig::try_parse_from([
+                "superbank-rpc",
+                "--disk-cache-gsfa-below-floor-ttl-secs",
+                "86401"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
