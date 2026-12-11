@@ -70,10 +70,22 @@ cargo run -p superbank --
 
 Prometheus metrics are served at `/metrics` and a liveness health check at `/health` on
 `METRICS_HOST:METRICS_PORT` (defaults: `0.0.0.0:9901`). `/health` returns `200 OK` while the
-ingestor is flushing normally, and `503 Service Unavailable` when no successful ClickHouse flush
-has occurred within `HEALTH_STALE_SECS` seconds (default: 120). Set `HEALTH_STALE_SECS=0` to
+ingestor starts up and while its most recent successful ClickHouse flush is within
+`HEALTH_STALE_SECS` seconds (default: 120). After the first flush, it returns
+`503 Service Unavailable` when the flush becomes stale. Set `HEALTH_STALE_SECS=0` to
 disable staleness checking. Set `METRICS_CLUSTER_LABEL` to attach a static `cluster="..."` label
 to every ingestor metric.
+
+The JSON body on both statuses reports the highest block metadata slot this
+process has written and the age of its last advance.
+
+```json
+{"last_inserted_slot": 420000001, "seconds_since_last_slot_advance": 4}
+```
+
+Both fields are `null` before the first block metadata insert. Repeated or
+older block slots and transaction-only flushes leave the slot age running.
+Compare the reported slot with the upstream tip to measure chain lag.
 
 For a portable Grafana view of these metrics, import the
 [`Superbank Ingest` dashboard](../../deploy/grafana/dashboards/superbank-ingest.json). It supports

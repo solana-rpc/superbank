@@ -5,8 +5,9 @@
 
 use std::borrow::Cow;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use axum::Json;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use once_cell::sync::OnceCell;
@@ -17,6 +18,7 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
 use prometheus_client_derive_encode::EncodeLabelSet;
+use serde::Serialize;
 use tracing::warn;
 
 const LATENCY_BUCKETS: [f64; 13] = [
@@ -53,7 +55,14 @@ struct SourceErrorLabels {
 struct SlotState {
     last_processed_slot: u64,
     last_inserted_slot: u64,
+    last_slot_advance: Option<Instant>,
     last_network_tip_slot: u64,
+}
+
+#[derive(Serialize)]
+struct IngestHealth {
+    last_inserted_slot: Option<u64>,
+    seconds_since_last_slot_advance: Option<u64>,
 }
 
 pub(crate) struct Metrics {
@@ -251,7 +260,10 @@ impl Metrics {
         self.last_successful_flush_timestamp_seconds
             .set(current_timestamp_seconds());
         self.update_slot_state(|state| {
-            state.last_inserted_slot = state.last_inserted_slot.max(max_slot);
+            if state.last_slot_advance.is_none() || max_slot > state.last_inserted_slot {
+                state.last_inserted_slot = max_slot;
+                state.last_slot_advance = Some(Instant::now());
+            }
         });
     }
 
@@ -318,6 +330,35 @@ impl Metrics {
                 kind: kind.to_string(),
             })
             .inc();
+    }
+
+    fn health(
+        &self,
+        stale_secs: u64,
+        now: Instant,
+        now_timestamp: i64,
+    ) -> (StatusCode, Json<IngestHealth>) {
+        let last_flush = self.last_successful_flush_timestamp_seconds.get();
+        let stale = stale_secs > 0
+            && last_flush > 0
+            && now_timestamp.saturating_sub(last_flush) > stale_secs as i64;
+        let status = if stale {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        };
+
+        let state = self
+            .slot_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let health = IngestHealth {
+            last_inserted_slot: state.last_slot_advance.map(|_| state.last_inserted_slot),
+            seconds_since_last_slot_advance: state
+                .last_slot_advance
+                .map(|advanced_at| now.saturating_duration_since(advanced_at).as_secs()),
+        };
+        (status, Json(health))
     }
 
     fn export(&self) -> Result<Vec<u8>, String> {
@@ -435,15 +476,7 @@ pub(crate) fn export_metrics() -> Result<Vec<u8>, String> {
 }
 
 pub async fn health_handler(stale_secs: u64) -> impl IntoResponse {
-    let last_flush = metrics().last_successful_flush_timestamp_seconds.get();
-    let stale = stale_secs > 0
-        && last_flush > 0
-        && current_timestamp_seconds().saturating_sub(last_flush) > stale_secs as i64;
-    if stale {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
-        StatusCode::OK
-    }
+    metrics().health(stale_secs, Instant::now(), current_timestamp_seconds())
 }
 
 pub async fn metrics_handler() -> impl IntoResponse {
@@ -477,4 +510,63 @@ fn clamp_i64(value: u64) -> i64 {
 
 fn clamp_usize(value: usize) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn health_has_no_slot_until_the_first_block_insert() {
+        let metrics = Metrics::new(None);
+        let (status, Json(health)) = metrics.health(120, Instant::now(), 1000);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health.last_inserted_slot, None);
+        assert_eq!(health.seconds_since_last_slot_advance, None);
+
+        metrics.set_last_processed_slot(1);
+        metrics.observe_transaction_insert(10);
+        let (_, Json(health)) = metrics.health(120, Instant::now(), current_timestamp_seconds());
+        assert_eq!(health.last_inserted_slot, None);
+        assert_eq!(health.seconds_since_last_slot_advance, None);
+
+        metrics.observe_block_insert(0, 1);
+        let (_, Json(health)) = metrics.health(120, Instant::now(), current_timestamp_seconds());
+        assert_eq!(health.last_inserted_slot, Some(0));
+    }
+
+    #[test]
+    fn health_reports_slot_progress_with_the_existing_liveness_status() {
+        let metrics = Metrics::new(None);
+        metrics.observe_block_insert(42, 1);
+        let advanced_at = metrics
+            .slot_state
+            .lock()
+            .unwrap()
+            .last_slot_advance
+            .unwrap();
+        metrics.observe_block_insert(42, 1);
+        metrics.observe_block_insert(41, 1);
+        metrics.observe_transaction_insert(10);
+
+        let now = advanced_at + Duration::from_secs(600);
+        let last_flush = metrics.last_successful_flush_timestamp_seconds.get();
+        let (status, Json(health)) = metrics.health(120, now, last_flush + 120);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(health.last_inserted_slot, Some(42));
+        assert_eq!(health.seconds_since_last_slot_advance, Some(600));
+
+        let (status, Json(health)) = metrics.health(120, now, last_flush + 121);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(health.last_inserted_slot, Some(42));
+        assert_eq!(health.seconds_since_last_slot_advance, Some(600));
+
+        let (status, _) = metrics.health(0, now, last_flush + 121);
+        assert_eq!(status, StatusCode::OK);
+
+        metrics.observe_block_insert(43, 1);
+        let (_, Json(health)) = metrics.health(120, Instant::now(), current_timestamp_seconds());
+        assert_eq!(health.last_inserted_slot, Some(43));
+    }
 }
