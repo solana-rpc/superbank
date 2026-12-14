@@ -1343,6 +1343,93 @@ mod tests {
     }
 
     #[test]
+    fn dispatcher_gives_a_free_permit_to_the_newest_queued_slot() {
+        use HeadBankEventKind::Confirmed;
+        // One blocking thread: a started build waits for it while the test holds it.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let head = Arc::new(HeadCache::new(64, 64));
+            for slot in 100..=103_u8 {
+                let mut block = crate::tests::large_synthetic_block_record(1, false);
+                block.metadata.slot = u64::from(slot);
+                block.metadata.blockhash = [slot; 32];
+                let mut record = block.transactions.remove(0);
+                record.slot = u64::from(slot);
+                record.signature = [slot; 64];
+                record.tx_signatures = vec![record.signature];
+                let signature = crate::solana_sdk::signature::Signature::from(record.signature);
+                head.insert_for_tests(signature, record, 0, &[], CommitmentLevel::Confirmed);
+                head.note_block_metadata(block.metadata);
+            }
+            let mut state = crate::tests::test_state();
+            {
+                let state = Arc::get_mut(&mut state).unwrap();
+                state.head_cache = Some(head.clone());
+                state.recent_block_responses = RecentBlockResponses::new(1 << 20);
+            }
+            let shape = parse_prebuild_shapes("transactionDetails=signatures")
+                .unwrap()
+                .0[0];
+            let prebuild = Prebuild::new(vec![shape], 1).unwrap();
+            // No permit comes free, as while a heavy block builds.
+            let building = prebuild.permits.clone().acquire_owned().await.unwrap();
+            let (sender, events) = broadcast::channel(16);
+            let task = tokio::spawn(run(
+                state.clone(),
+                head.clone(),
+                events,
+                Some(prebuild.clone()),
+            ));
+            // The dispatcher runs after each event, so it sees the oldest slot alone first.
+            for slot in 100..=103_u8 {
+                sender
+                    .send(event(u64::from(slot), slot, Confirmed))
+                    .unwrap();
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            let started = || {
+                (100..=103_u8)
+                    .filter(|slot| {
+                        let key = shape.key(u64::from(*slot), [*slot; 32]);
+                        state.recent_block_responses.contains(&key)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(started().is_empty(), "no build starts without a permit");
+
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || held.recv());
+            drop(building);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while started().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("a build started");
+            assert_eq!(started(), [103], "the newest slot builds first");
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            // No slot is lagging, so the older slots follow.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while state.recent_block_responses.resident().0 < 4 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("every queued slot was built");
+            task.abort();
+        });
+    }
+
+    #[test]
     fn demand_halves_every_half_life() {
         let now = Instant::now();
         let mut count = Decaying::default();
