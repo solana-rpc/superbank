@@ -107,6 +107,7 @@ yellowstone-grpc-proto = { version = "14.0.1", optional = true }
 [dev-dependencies]
 base64 = "0.22"
 clickhouse = { version = "0.15", features = ["test-util"] }
+libc = "0.2"
 tempfile = "3"
 
 [build-dependencies]

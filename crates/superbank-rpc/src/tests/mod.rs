@@ -6,6 +6,7 @@
 mod agave44_transaction;
 mod backend_admission;
 mod base58_encode;
+mod base58_response_bench;
 mod block_ranges;
 mod cache_refresh;
 #[cfg(feature = "grpc-head-cache")]

@@ -6885,6 +6885,7 @@ dependencies = [
  "hyper-util",
  "jsonrpc-core",
  "kubert-prometheus-process",
+ "libc",
  "moka",
  "once_cell",
  "pprof2",
