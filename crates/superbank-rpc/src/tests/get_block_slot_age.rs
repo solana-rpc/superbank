@@ -79,7 +79,8 @@ async fn slot_age_counts_each_request_once_under_the_tier_that_took_it() {
 
     // A request dropped while it waits for a hydration permit counts under the tier it reached.
     let mut state = state_with(0);
-    Arc::get_mut(&mut state).unwrap().hydration_sem = Arc::new(Semaphore::new(0));
+    Arc::get_mut(&mut state).unwrap().hydration =
+        HydrationAdmission::new(HydrationLimits::shared(0));
     let dropped = tokio::time::timeout(PENDING, get_block_with(&state, SLOT, "signatures")).await;
     assert!(dropped.is_err());
     assert_eq!(counts(), [store + 1, head + 2, disk, clickhouse + 2]);

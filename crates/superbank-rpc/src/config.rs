@@ -592,10 +592,29 @@ pub struct RpcConfig {
     #[arg(long, env = "HYDRATION_CPU_CONCURRENCY", default_value_t = 8)]
     pub(crate) hydration_cpu_concurrency: usize,
 
+    /// Hydration permits that only getTransaction and getTransactionsForAddress may use.
+    /// Must be below HYDRATION_CPU_CONCURRENCY. 0 disables.
+    #[arg(long, env = "HYDRATION_TRANSACTION_RESERVE", default_value_t = 0)]
+    pub(crate) hydration_transaction_reserve: usize,
+
     /// Max blocking threads one getBlock full/accounts build may use. Extra
     /// threads come from the hydration pool only when free; 1 disables.
     #[arg(long, env = "GET_BLOCK_HYDRATION_PARALLELISM", default_value_t = 4)]
     pub(crate) get_block_hydration_parallelism: usize,
+
+    /// Max hydration permits that all getBlock builds hold together, extra chunks
+    /// included. 0 leaves getBlock limited only by the pool and the reserve.
+    #[arg(long, env = "GET_BLOCK_HYDRATION_MAX_PERMITS", default_value_t = 0)]
+    pub(crate) get_block_hydration_max_permits: usize,
+
+    /// Hydration permits that getBlock builds from the disk cache or ClickHouse hold
+    /// while other requests wait; idle permits may be borrowed. 0 disables.
+    #[arg(
+        long,
+        env = "GET_BLOCK_HYDRATION_HISTORICAL_PERMITS",
+        default_value_t = 0
+    )]
+    pub(crate) get_block_hydration_historical_permits: usize,
 
     /// getTransaction records of at most this many bytes hydrate on the async worker
     /// without a hydration permit. 0 disables.
@@ -1486,6 +1505,9 @@ mod config_tests {
         assert!(cfg.get_block_response_cache_share_confirmed);
         assert!(cfg.get_block_response_cache_unsupported_version);
         assert_eq!(cfg.get_block_hydration_parallelism, 4);
+        assert_eq!(cfg.hydration_transaction_reserve, 0);
+        assert_eq!(cfg.get_block_hydration_max_permits, 0);
+        assert_eq!(cfg.get_block_hydration_historical_permits, 0);
         assert_eq!(cfg.get_transaction_inline_hydration_max_bytes, 0);
         assert!(!cfg.rpc_response_gzip_enabled);
         assert!(!cfg.metrics_capture_x_endpoint());

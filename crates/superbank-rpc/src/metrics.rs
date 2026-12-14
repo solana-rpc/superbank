@@ -7,7 +7,7 @@ use std::fmt;
 use std::future::Future;
 #[cfg(feature = "grpc-head-cache")]
 use std::sync::Mutex;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use axum::http::{StatusCode, header};
@@ -23,8 +23,9 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
 use prometheus_client_derive_encode::EncodeLabelSet;
-use tokio::sync::Semaphore;
 use tracing::warn;
+
+use crate::hydration_admission::HydrationAdmission;
 
 /// Global metrics registry and collectors used by the RPC service.
 pub static METRICS: Lazy<Metrics> = Lazy::new(Metrics::new);
@@ -990,8 +991,8 @@ pub struct Metrics {
     hydration_permit_waiters: Family<HydrationPermitLabels, Gauge>,
     hydration_permits_limit: Gauge,
     hydration_permits_in_use: Gauge,
-    /// The shared hydration semaphore, read at scrape time for `hydration_permits_in_use`.
-    hydration_semaphore: OnceLock<HydrationSemaphore>,
+    /// The shared hydration permits, read at scrape time for `hydration_permits_in_use`.
+    hydration_admission: OnceLock<HydrationAdmission>,
 }
 
 impl Metrics {
@@ -1921,7 +1922,7 @@ impl Metrics {
         let hydration_permits_limit = Gauge::default();
         registry.register(
             "hydration_permits_limit",
-            "HYDRATION_CPU_CONCURRENCY permits in the shared hydration semaphore",
+            "HYDRATION_CPU_CONCURRENCY permits in the shared hydration pool",
             hydration_permits_limit.clone(),
         );
         let hydration_permits_in_use = Gauge::default();
@@ -2144,7 +2145,7 @@ impl Metrics {
             hydration_permit_waiters,
             hydration_permits_limit,
             hydration_permits_in_use,
-            hydration_semaphore: OnceLock::new(),
+            hydration_admission: OnceLock::new(),
         }
     }
 
@@ -2627,25 +2628,19 @@ impl Metrics {
         Ok(buffer.into_bytes())
     }
 
-    fn watch_hydration_semaphore(&self, semaphore: Arc<Semaphore>, limit: usize) {
-        if self
-            .hydration_semaphore
-            .set(HydrationSemaphore { semaphore, limit })
-            .is_ok()
-        {
+    fn watch_hydration_permits(&self, hydration: HydrationAdmission) {
+        let limit = hydration.limits().total;
+        if self.hydration_admission.set(hydration).is_ok() {
             self.hydration_permits_limit
                 .set(i64::try_from(limit).unwrap_or(i64::MAX));
         }
     }
 
-    /// Reads the permits in use from the semaphore, so requests pay nothing for the gauge.
+    /// Reads the permits in use from the pool, so requests pay nothing for the gauge.
     fn refresh_hydration_permits_in_use(&self) {
-        if let Some(hydration) = self.hydration_semaphore.get() {
-            let in_use = hydration
-                .limit
-                .saturating_sub(hydration.semaphore.available_permits());
+        if let Some(hydration) = self.hydration_admission.get() {
             self.hydration_permits_in_use
-                .set(i64::try_from(in_use).unwrap_or(i64::MAX));
+                .set(i64::try_from(hydration.in_use()).unwrap_or(i64::MAX));
         }
     }
 
@@ -3904,16 +3899,10 @@ struct HydrationPermitLabels {
     method: &'static str,
 }
 
-#[derive(Debug)]
-struct HydrationSemaphore {
-    semaphore: Arc<Semaphore>,
-    limit: usize,
-}
-
-/// Exports `limit` and the permits in use of the shared hydration semaphore. Only the first call
+/// Exports the limit and the permits in use of the shared hydration pool. Only the first call
 /// takes effect.
-pub(crate) fn watch_hydration_semaphore(semaphore: Arc<Semaphore>, limit: usize) {
-    metrics().watch_hydration_semaphore(semaphore, limit);
+pub(crate) fn watch_hydration_permits(hydration: HydrationAdmission) {
+    metrics().watch_hydration_permits(hydration);
 }
 
 /// Counts one hydration permit waiter for `method` and records its wait when dropped, so
@@ -4259,6 +4248,7 @@ mod tests {
 
     #[test]
     fn hydration_permits_in_use_are_read_at_scrape_time() {
+        use crate::hydration_admission::{HydrationClass, HydrationLimits};
         let metrics = Metrics::new();
         let in_use = |metrics: &Metrics| {
             let exported = String::from_utf8(metrics.export().expect("metrics export"))
@@ -4276,17 +4266,18 @@ mod tests {
         };
         assert_eq!(in_use(&metrics), (Some("0".into()), Some("0".into())));
 
-        let semaphore = Arc::new(Semaphore::new(4));
-        metrics.watch_hydration_semaphore(semaphore.clone(), 4);
+        let hydration = HydrationAdmission::new(HydrationLimits::shared(4));
+        metrics.watch_hydration_permits(hydration.clone());
         let held: Vec<_> = (0..3)
-            .map(|_| semaphore.clone().try_acquire_owned().expect("free permit"))
+            .map(|_| hydration.try_acquire(HydrationClass::Block))
             .collect();
+        assert!(held.iter().all(Option::is_some));
         assert_eq!(in_use(&metrics), (Some("4".into()), Some("3".into())));
         drop(held);
         assert_eq!(in_use(&metrics), (Some("4".into()), Some("0".into())));
 
-        // Only the first semaphore is watched.
-        metrics.watch_hydration_semaphore(Arc::new(Semaphore::new(9)), 9);
+        // Only the first pool is watched.
+        metrics.watch_hydration_permits(HydrationAdmission::new(HydrationLimits::shared(9)));
         assert_eq!(in_use(&metrics), (Some("4".into()), Some("0".into())));
     }
 

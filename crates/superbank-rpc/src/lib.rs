@@ -57,6 +57,7 @@ mod handlers;
 #[cfg(feature = "grpc-head-cache")]
 mod head_cache;
 mod hydration;
+mod hydration_admission;
 #[cfg(feature = "pyroscope")]
 mod profiling;
 mod rpc;

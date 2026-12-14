@@ -79,6 +79,7 @@ use crate::hydration::{
     hydrate_block_record, hydrate_transaction_record, parse_instruction_error_display,
     parse_transaction_error_display,
 };
+use crate::hydration_admission::{HydrationAdmission, HydrationLimits};
 use crate::metrics;
 use crate::request_filter::RpcParameterFilterSet;
 use crate::rpc::json_rpc_error_response;
@@ -193,7 +194,7 @@ fn test_state_with_token_owner_activity_available(available: bool) -> Arc<AppSta
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
@@ -308,7 +309,7 @@ pub(crate) fn test_state_with_clickhouse_url(clickhouse_url: &str) -> Arc<AppSta
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
@@ -377,7 +378,7 @@ async fn test_state_with_clickhouse_cached_signature_slot(
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
@@ -438,7 +439,7 @@ fn test_state_with_head_cache(head_cache: Arc<HeadCache>) -> Arc<AppState> {
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
@@ -500,7 +501,7 @@ fn test_state_with_head_cache_and_clickhouse_url(
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
@@ -569,7 +570,7 @@ async fn test_state_with_head_cache_and_cached_signature_slot(
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
@@ -8331,6 +8332,8 @@ mod get_block_head_proof;
 mod get_block_recent_store;
 #[cfg(feature = "grpc-head-cache")]
 mod get_block_slot_age;
+#[cfg(feature = "grpc-head-cache")]
+mod hydration_classes;
 #[cfg(feature = "disk-cache")]
 mod gsfa_race {
     //! getSignaturesForAddress races the local page against the primary's full page.

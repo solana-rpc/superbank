@@ -95,6 +95,12 @@ export default {
           relations: [{ type: 'see', to: 'HEAD_CACHE_MAX_PER_ADDRESS' }],
         }),
         opt('HYDRATION_CPU_CONCURRENCY', { type: 'usize', default: '8', text: 'Concurrent CPU-heavy response hydration jobs (bounds `spawn_blocking` use).' }),
+        opt('HYDRATION_TRANSACTION_RESERVE', {
+          type: 'usize',
+          default: '0',
+          text: 'Hydration permits that only `getTransaction` and `getTransactionsForAddress` may use. Other requests together hold at most `HYDRATION_CPU_CONCURRENCY` minus the reserve. Must be below `HYDRATION_CPU_CONCURRENCY`. Zero disables it.',
+          relations: [{ type: 'capped-by', to: 'HYDRATION_CPU_CONCURRENCY' }],
+        }),
       ],
     },
     {
@@ -153,6 +159,21 @@ export default {
           default: '4',
           text: 'Blocking threads one full or accounts `getBlock` build may use. Extra threads come from the hydration pool only when free; 1 disables chunking.',
           relations: [{ type: 'see', to: 'HYDRATION_CPU_CONCURRENCY' }],
+        }),
+        opt('GET_BLOCK_HYDRATION_MAX_PERMITS', {
+          type: 'usize',
+          default: '0',
+          text: 'Hydration permits that all `getBlock` builds hold together, extra chunk permits included. The transaction reserve wins over a larger value. Zero sets no cap of its own.',
+          relations: [
+            { type: 'capped-by', to: 'HYDRATION_CPU_CONCURRENCY' },
+            { type: 'see', to: 'HYDRATION_TRANSACTION_RESERVE' },
+          ],
+        }),
+        opt('GET_BLOCK_HYDRATION_HISTORICAL_PERMITS', {
+          type: 'usize',
+          default: '0',
+          text: 'Hydration permits that `getBlock` builds from the disk cache or source ClickHouse hold together while another request waits. When no other request waits, they borrow idle permits up to the `getBlock` cap. Head-cache builds only use the cap. Zero sets no share of its own.',
+          relations: [{ type: 'capped-by', to: 'GET_BLOCK_HYDRATION_MAX_PERMITS' }],
         }),
         opt('GET_BLOCK_RECENT_STORE_MAX_BYTES', {
           type: 'u64 (bytes)',
