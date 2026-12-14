@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Speculative banks are scoped to one subscription; only a selected bank is published.
-use super::{HeadBankEventKind, HeadCache, PreparedTransaction, coverage::Link};
+use super::{HeadBankEventKind, HeadCache, PreparedTransaction, coverage::Link, resume};
 use crate::clickhouse::{BlockFooterRecord, BlockMetadataRecord};
 use solana_commitment_config::CommitmentLevel;
 use std::{
@@ -31,6 +31,43 @@ pub(super) struct BankState {
     selected: HashMap<u64, u64>,
     canonical: HashMap<u64, u64>,
     discarded: HashSet<BankKey>,
+    // Rows of an ended subscription that reads skip until this one proves the anchor.
+    held: Option<Held>,
+    // Held rows sit below this slot, so this subscription accepts no bank there.
+    resume_floor: u64,
+    // When a reconnect subscribed; cleared once its coverage is usable.
+    subscribed: Option<Instant>,
+    outcome: Option<&'static str>,
+}
+
+impl BankState {
+    /// Whether `slot` holds rows that this subscription has not verified yet.
+    pub(super) fn hides(&self, slot: u64) -> bool {
+        self.held.as_ref().is_some_and(|held| held.hides(slot))
+    }
+}
+
+/// The finalized chain an ended subscription verified, below its newest link.
+struct Held {
+    // The newest finalized link. The next subscription replays from its slot.
+    anchor: Link,
+    // Links strictly below the anchor, newest first, never empty.
+    links: Vec<Link>,
+    // A subscription asked the producer to replay from the anchor.
+    replayed: bool,
+}
+
+impl Held {
+    fn hides(&self, slot: u64) -> bool {
+        let floor = self.links.last().map_or(self.anchor.slot, |link| link.slot);
+        (floor..self.anchor.slot).contains(&slot)
+    }
+
+    fn holds(&self, slot: u64) -> bool {
+        self.links
+            .binary_search_by(|link| slot.cmp(&link.slot))
+            .is_ok()
+    }
 }
 
 #[derive(Default)]
@@ -56,6 +93,7 @@ enum BankOp {
     Freeze,
     Commit,
     Discard,
+    Resume,
 }
 
 impl BankOp {
@@ -69,6 +107,7 @@ impl BankOp {
             Self::Freeze => "freeze",
             Self::Commit => "commit",
             Self::Discard => "discard",
+            Self::Resume => "resume",
         }
     }
 
@@ -162,22 +201,20 @@ impl HeadCache {
     pub(super) fn start_bank_session(&self, minimum: CommitmentLevel) -> u64 {
         let mut state = self.write_banks(BankOp::SessionStart);
         let session = state.session.checked_add(1).expect("head session overflow");
+        let held = state.held.take();
         // Even an identical node-local ID can name a different bank after reconnecting.
-        let slots: Vec<_> = self
-            .slot_commitment
-            .iter()
-            .map(|entry| *entry.key())
-            .collect();
-        for slot in slots {
-            self.remove_slot_inner(slot, HeadBankEventKind::Evicted);
-        }
+        self.remove_unheld_slots(held.as_ref());
         self.latest_slot.store(0, Ordering::Relaxed);
-        self.address_truncated_slot.clear();
+        if held.is_none() {
+            self.address_truncated_slot.clear();
+        }
         let previous = std::mem::replace(
             &mut *state,
             BankState {
                 session,
                 minimum_commitment: rank(minimum),
+                resume_floor: held.as_ref().map_or(0, |held| held.anchor.slot),
+                held,
                 ..Default::default()
             },
         );
@@ -191,24 +228,208 @@ impl HeadCache {
         if state.session != session {
             return;
         }
-        let slots: Vec<_> = self
-            .slot_commitment
-            .iter()
-            .map(|entry| *entry.key())
-            .collect();
-        for slot in slots {
-            self.remove_slot_inner(slot, HeadBankEventKind::Evicted);
-        }
+        let held = match state.held.take() {
+            // The subscription failed before it asked for the replay.
+            Some(held) if !held.replayed => Some(held),
+            Some(held) => {
+                self.drop_held(&mut state, held, resume::REPLAY_ERROR);
+                None
+            }
+            None => self.hold_finalized_chain(),
+        };
+        self.remove_unheld_slots(held.as_ref());
         state.session = state.session.checked_add(1).expect("head session overflow");
         self.retire(std::mem::take(&mut state.banks));
         state.selected.clear();
         state.canonical.clear();
         state.discarded.clear();
+        state.held = held;
         self.latest_slot.store(0, Ordering::Relaxed);
         self.coverage
             .write()
             .expect("head coverage lock")
             .disconnect();
+    }
+
+    /// Removes every slot that `held` does not keep. With held slots, each event names
+    /// only its own slot.
+    fn remove_unheld_slots(&self, held: Option<&Held>) {
+        let kind = if held.is_some() {
+            HeadBankEventKind::Reset
+        } else {
+            HeadBankEventKind::Evicted
+        };
+        let slots: Vec<_> = self
+            .slot_commitment
+            .iter()
+            .map(|entry| *entry.key())
+            .filter(|slot| !held.is_some_and(|held| held.holds(*slot)))
+            .collect();
+        for slot in slots {
+            self.remove_slot_inner(slot, kind);
+        }
+    }
+
+    /// The verified finalized chain below its newest link, when resume is on and each
+    /// link still has its finalized rows.
+    fn hold_finalized_chain(&self) -> Option<Held> {
+        self.resume_max_replay?;
+        let chain = self
+            .coverage
+            .read()
+            .expect("head coverage lock")
+            .finalized_chain();
+        let (&anchor, below) = chain.split_first()?;
+        let links: Vec<_> = below
+            .iter()
+            .copied()
+            .take_while(|link| {
+                self.slot_commitment
+                    .get(&link.slot)
+                    .is_some_and(|commitment| *commitment == CommitmentLevel::Finalized)
+                    && self
+                        .slot_block_metadata
+                        .get(&link.slot)
+                        .is_some_and(|meta| meta.blockhash == link.hash)
+            })
+            .collect();
+        (!links.is_empty()).then_some(Held {
+            anchor,
+            links,
+            replayed: false,
+        })
+    }
+
+    /// The slot to replay from while held slots wait for `session`.
+    pub(super) fn resume_anchor(&self, session: u64) -> Option<u64> {
+        let state = self.banks.read().expect("head bank lock");
+        if state.session != session {
+            return None;
+        }
+        state.held.as_ref().map(|held| held.anchor.slot)
+    }
+
+    /// `from_slot` for `session`: the anchor when the producer's `current` slot is within
+    /// the replay bound. Otherwise it drops the held slots and returns `None`.
+    pub(super) fn plan_replay(&self, session: u64, current: Option<u64>) -> Option<u64> {
+        let max = self.resume_max_replay?;
+        let mut state = self.write_banks(BankOp::Resume);
+        if state.session != session {
+            return None;
+        }
+        let anchor = state.held.as_ref()?.anchor.slot;
+        let outcome = match current {
+            None => resume::REPLAY_ERROR,
+            Some(current) if current.saturating_sub(anchor) > max => resume::GAP,
+            Some(_) => return Some(anchor),
+        };
+        let held = state.held.take().expect("held slots");
+        self.drop_held(&mut state, held, outcome);
+        None
+    }
+
+    /// Records the subscribe of `session`. A reconnect starts the usable-coverage timer.
+    pub(super) fn mark_subscribed(&self, session: u64, replayed: bool, reconnect: bool) {
+        let mut state = self.write_banks(BankOp::Resume);
+        if state.session != session {
+            return;
+        }
+        if let Some(held) = state.held.as_mut() {
+            held.replayed |= replayed;
+        }
+        if !reconnect {
+            return;
+        }
+        state.subscribed = Some(Instant::now());
+        if state.outcome.is_none() {
+            if self.resume_max_replay.is_none() {
+                self.decide(&mut state, resume::DISABLED);
+            } else if state.held.is_none() {
+                self.decide(&mut state, resume::GAP);
+            }
+        }
+    }
+
+    fn decide(&self, state: &mut BankState, outcome: &'static str) {
+        state.outcome = Some(outcome);
+        crate::metrics::head_cache_resume_outcome(outcome);
+    }
+
+    /// Removes the held rows, with an event that also drops older store entries.
+    fn drop_held(&self, state: &mut BankState, held: Held, outcome: &'static str) {
+        for link in &held.links {
+            self.remove_slot_rows(link.slot, HeadBankEventKind::Evicted);
+        }
+        crate::metrics::head_cache_resume_slots(0, held.links.len());
+        self.decide(state, outcome);
+    }
+
+    /// Restores, drops or keeps waiting on the held slots, then times usable coverage once.
+    fn check_resume(&self, state: &mut BankState) {
+        if let (Some(held), Some(max)) = (state.held.as_ref(), self.resume_max_replay) {
+            let proof = self.coverage.read().expect("head coverage lock");
+            let anchor = held.anchor;
+            let outcome = match proof.finalized_link(anchor.slot) {
+                Some(link) if link == anchor => Some(resume::RESUMED),
+                Some(_) => Some(resume::CONFLICT),
+                None if proof.bypasses(anchor) => Some(resume::CONFLICT),
+                None if proof
+                    .finalized_tip()
+                    .is_some_and(|tip| tip > anchor.slot.saturating_add(max)) =>
+                {
+                    Some(resume::GAP)
+                }
+                None => None,
+            };
+            drop(proof);
+            if let Some(outcome) = outcome {
+                let held = state.held.take().expect("held slots");
+                if outcome == resume::RESUMED {
+                    self.restore_held(state, held);
+                } else {
+                    self.drop_held(state, held, outcome);
+                }
+            }
+        }
+        if let (Some(subscribed), Some(outcome)) = (state.subscribed, state.outcome)
+            && self
+                .coverage
+                .read()
+                .expect("head coverage lock")
+                .usable(Instant::now())
+        {
+            crate::metrics::head_cache_reconnect_usable(
+                outcome,
+                subscribed.elapsed().as_secs_f64(),
+            );
+            state.subscribed = None;
+        }
+    }
+
+    /// Extends the proof below the proven anchor with the held links that retention still
+    /// keeps, newest first, and drops the rest.
+    fn restore_held(&self, state: &mut BankState, held: Held) {
+        let floor = self.min_retained_slot();
+        let mut proof = self.coverage.write().expect("head coverage lock");
+        let kept = held
+            .links
+            .iter()
+            .take_while(|link| {
+                link.slot >= floor
+                    && self
+                        .slot_block_metadata
+                        .get(&link.slot)
+                        .is_some_and(|meta| meta.blockhash == link.hash)
+                    && proof.restore(**link)
+            })
+            .count();
+        proof.retain(self.latest_slot(), self.retain_slots);
+        drop(proof);
+        for link in &held.links[kept..] {
+            self.remove_slot_rows(link.slot, HeadBankEventKind::Evicted);
+        }
+        crate::metrics::head_cache_resume_slots(kept, held.links.len() - kept);
+        self.decide(state, resume::RESUMED);
     }
 
     pub(super) fn stage_bank_metadata(
@@ -336,6 +557,7 @@ impl HeadCache {
         bank.sealed_hash = Some(hash);
         bank.transactions = Some(rows);
         self.publish_bank(&mut state, key);
+        self.check_resume(&mut state);
         self.retain_banks(&mut state);
     }
 
@@ -398,6 +620,7 @@ impl HeadCache {
         }
         proof.retain(slot, self.retain_slots);
         drop(proof);
+        self.check_resume(&mut state);
         self.retain_banks(&mut state);
     }
 
@@ -433,7 +656,7 @@ impl HeadCache {
 
     fn accept_bank(&self, state: &BankState, session: u64, key: BankKey) -> bool {
         state.session == session
-            && key.0 >= self.bank_floor(state)
+            && key.0 >= self.bank_floor(state).max(state.resume_floor)
             && !state.discarded.contains(&key)
             && state
                 .canonical

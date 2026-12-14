@@ -733,6 +733,29 @@ struct HeadCacheCommitmentWaitLabels {
     outcome: &'static str,
 }
 
+#[cfg(feature = "grpc-head-cache")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct HeadCacheResumeLabels {
+    outcome: &'static str,
+}
+
+#[cfg(feature = "grpc-head-cache")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct HeadCacheResumeSlotLabels {
+    kind: &'static str,
+}
+
+/// From a quick replay to a rebuild of several hundred slots.
+#[cfg(feature = "grpc-head-cache")]
+const RECONNECT_USABLE_BUCKETS: [f64; 13] = [
+    0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+];
+
+#[cfg(feature = "grpc-head-cache")]
+fn reconnect_usable_histogram() -> Histogram {
+    Histogram::new(RECONNECT_USABLE_BUCKETS)
+}
+
 #[cfg(feature = "grpc-streaming")]
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct SuperbankGrpcMethodLabels {
@@ -868,6 +891,12 @@ pub struct Metrics {
     head_cache_commitment_waits: Family<HeadCacheCommitmentWaitLabels, Counter>,
     #[cfg(feature = "grpc-head-cache")]
     head_cache_commitment_wait_seconds: Family<HeadCacheCommitmentWaitLabels, Histogram>,
+    #[cfg(feature = "grpc-head-cache")]
+    head_cache_resume_outcomes: Family<HeadCacheResumeLabels, Counter>,
+    #[cfg(feature = "grpc-head-cache")]
+    head_cache_resume_slots: Family<HeadCacheResumeSlotLabels, Counter>,
+    #[cfg(feature = "grpc-head-cache")]
+    head_cache_reconnect_usable_seconds: Family<HeadCacheResumeLabels, Histogram>,
 
     #[cfg(feature = "grpc-streaming")]
     superbank_grpc_stream_requests_total: Family<SuperbankGrpcMethodLabels, Counter>,
@@ -1092,6 +1121,13 @@ impl Metrics {
         #[cfg(feature = "grpc-head-cache")]
         let head_cache_commitment_wait_seconds =
             Family::new_with_constructor(serving_latency_histogram as fn() -> Histogram);
+        #[cfg(feature = "grpc-head-cache")]
+        let head_cache_resume_outcomes = Family::default();
+        #[cfg(feature = "grpc-head-cache")]
+        let head_cache_resume_slots = Family::default();
+        #[cfg(feature = "grpc-head-cache")]
+        let head_cache_reconnect_usable_seconds =
+            Family::new_with_constructor(reconnect_usable_histogram as fn() -> Histogram);
 
         #[cfg(feature = "grpc-streaming")]
         let superbank_grpc_stream_requests_total = Family::default();
@@ -1584,6 +1620,21 @@ impl Metrics {
                 "Time getTransaction waited for a head signature to reach the requested commitment",
                 head_cache_commitment_wait_seconds.clone(),
             );
+            registry.register(
+                "head_cache_resume_outcomes",
+                "gRPC head cache reconnects by resume outcome",
+                head_cache_resume_outcomes.clone(),
+            );
+            registry.register(
+                "head_cache_resume_slots",
+                "Finalized slots held across a gRPC head cache reconnect, by kept or dropped",
+                head_cache_resume_slots.clone(),
+            );
+            registry.register(
+                "head_cache_reconnect_usable_seconds",
+                "Time from a gRPC head cache resubscribe to a trusted finalized tip, by resume outcome",
+                head_cache_reconnect_usable_seconds.clone(),
+            );
         }
 
         #[cfg(feature = "disk-cache")]
@@ -1996,6 +2047,12 @@ impl Metrics {
             head_cache_commitment_waits,
             #[cfg(feature = "grpc-head-cache")]
             head_cache_commitment_wait_seconds,
+            #[cfg(feature = "grpc-head-cache")]
+            head_cache_resume_outcomes,
+            #[cfg(feature = "grpc-head-cache")]
+            head_cache_resume_slots,
+            #[cfg(feature = "grpc-head-cache")]
+            head_cache_reconnect_usable_seconds,
             #[cfg(feature = "grpc-streaming")]
             superbank_grpc_stream_requests_total,
             #[cfg(feature = "grpc-streaming")]
@@ -3074,6 +3131,51 @@ pub(crate) fn head_cache_commitment_waits_count(outcome: &'static str) -> u64 {
         .head_cache_commitment_waits
         .get_or_create(&HeadCacheCommitmentWaitLabels { outcome })
         .get()
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn head_cache_resume_outcome(outcome: &'static str) {
+    metrics()
+        .head_cache_resume_outcomes
+        .get_or_create(&HeadCacheResumeLabels { outcome })
+        .inc();
+}
+
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn head_cache_resume_outcome_count(outcome: &'static str) -> u64 {
+    metrics()
+        .head_cache_resume_outcomes
+        .get_or_create(&HeadCacheResumeLabels { outcome })
+        .get()
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn head_cache_resume_slots(kept: usize, dropped: usize) {
+    let metrics = metrics();
+    for (kind, slots) in [("kept", kept), ("dropped", dropped)] {
+        if slots > 0 {
+            metrics
+                .head_cache_resume_slots
+                .get_or_create(&HeadCacheResumeSlotLabels { kind })
+                .inc_by(slots as u64);
+        }
+    }
+}
+
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn head_cache_resume_slots_count(kind: &'static str) -> u64 {
+    metrics()
+        .head_cache_resume_slots
+        .get_or_create(&HeadCacheResumeSlotLabels { kind })
+        .get()
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn head_cache_reconnect_usable(outcome: &'static str, seconds: f64) {
+    metrics()
+        .head_cache_reconnect_usable_seconds
+        .get_or_create(&HeadCacheResumeLabels { outcome })
+        .observe(seconds);
 }
 
 #[cfg(feature = "grpc-head-cache")]

@@ -5327,10 +5327,17 @@ async fn handle_json_rpc_omits_disabled_header_labels_when_capture_off() {
         rpc_requests_without_header_labels,
         "metrics output should omit disabled request header labels: {text}"
     );
-    assert!(
-        !text.contains("=\"disabled\""),
-        "metrics output unexpectedly contains disabled label values: {text}"
-    );
+    for label in [
+        "x_endpoint",
+        "x_rpc_node",
+        "x_subscription_id",
+        "x_account_id",
+    ] {
+        assert!(
+            !text.contains(&format!("{label}=\"disabled\"")),
+            "metrics output unexpectedly contains disabled label values: {text}"
+        );
+    }
 }
 
 #[tokio::test]
