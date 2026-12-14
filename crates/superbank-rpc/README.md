@@ -349,6 +349,24 @@ How the two limits combine: with only the global limit, slow ClickHouse reads ca
 | `superbank_rpc_backend_admission_total{operation,outcome}` | JSON-RPC calls that got a backend permit (`admitted`) or were shed (`shed`). `operation` is the ClickHouse operation that asked first. |
 | `superbank_rpc_backend_admission_wait_seconds` | Histogram of the time a call waited for a backend permit, including waits that ended in a shed. |
 
+#### getBlock queue
+
+The getBlock queue bounds `getBlock` work that loads or holds a block payload while it waits for a `HYDRATION_CPU_CONCURRENCY` permit. A request enters the queue before it loads a payload from the disk cache or source ClickHouse. A head-cache read is in memory, so a request enters after it. The request leaves the queue when it gets its first hydration permit, or when it ends or is cancelled. Response-cache hits and recent-store hits never enter the queue, so they answer before any permit wait or payload load. Requests with `transactionDetails: none` take no permit and never enter the queue.
+
+- `GET_BLOCK_QUEUE_MAX_PENDING` (default `0`, off) limits the number of requests in the queue. The check runs before the load.
+- `GET_BLOCK_QUEUE_MAX_PENDING_BYTES` (default `0`, off) limits the approximate payload bytes in the queue. The size of a payload is not known before the load, so the check before the load sheds a request only when the queued bytes already reach the limit. After the load, the request charges the real payload size. A payload larger than the limit passes only when no other payload is queued. A head-cache payload shares its records with the head cache, so it charges only the record handles.
+- `GET_BLOCK_QUEUE_MIN_REMAINING_MS` (default `0`, off) is the least time before the `RPC_REQUEST_TIMEOUT_MS` deadline that a request needs to start a load or a permit wait. A request that misses the disk cache checks again before its source ClickHouse load. A permit wait also ends when only this much time is left. Startup rejects a value that is not below `RPC_REQUEST_TIMEOUT_MS`. In a batch, each item uses the deadline of its envelope.
+
+Shed work gets JSON-RPC error `-32000` with the message `Server busy: getBlock request shed`, and `data.reason` is `count`, `bytes` or `deadline`. The response is HTTP `200`, also with `--emit-http-errors`, so a proxy does not retry it or mark the backend unhealthy. Solana clients do not retry a JSON-RPC error. Requests that wait for the same response-cache or recent-store build as the shed request get the same answer. The route metric counts shed work as `rpc_error`. Concurrent misses for the same response-cache key each load their own payload, and each keeps its place in the queue until the shared build ends.
+
+With the default values, the queue only counts. Use the gauges below to size the limits.
+
+| Metric | Meaning |
+| --- | --- |
+| `superbank_get_block_queue_pending` | Gauge of `getBlock` requests in the queue. |
+| `superbank_get_block_queue_pending_bytes` | Gauge of the approximate payload bytes that the queued requests hold. |
+| `superbank_get_block_queue_rejections_total{reason,stage}` | Shed `getBlock` work. `reason` is `count`, `bytes` or `deadline`. `stage` is `load` (before the load), `charge` (after the load) or `wait` (before or during the permit wait). |
+
 ### Hydration permit classes
 
 `HYDRATION_CPU_CONCURRENCY` permits bound CPU-heavy hydration on the blocking pool. By default, all requests share one first-come, first-served pool. Three optional limits split the pool by request class:
@@ -525,6 +543,7 @@ eligible item promotes the whole HTTP response to `503`.
 A single response carries its classification from the response builder, so promotion does not
 read or buffer its body, and a streamed body keeps streaming. Batch responses are scanned.
 A call shed by `RPC_BACKEND_CONCURRENCY_LIMIT` returns its method's ClickHouse-failure error and is promoted the same way (see "Request admission").
+A `getBlock` request shed by the getBlock queue returns `-32000` with the message `Server busy: getBlock request shed`. It stays HTTP `200` (see "getBlock queue").
 For `getInflationReward`, both boundary-unavailable (`-32004`) and rewards-period-active (`-32017`)
 are data-condition errors and remain HTTP `200`; ClickHouse query, metadata, and integrity failures
 continue to use internal error (`-32603`) and are eligible for HTTP `503`.
@@ -1095,6 +1114,9 @@ CLI flags and environment variables (see `crates/superbank-rpc/src/config.rs`):
 | `--rpc-concurrency-limit` | `RPC_CONCURRENCY_LIMIT` | `512` | Maximum number of in-flight HTTP JSON-RPC envelopes. See "Request admission". |
 | `--rpc-backend-concurrency-limit` | `RPC_BACKEND_CONCURRENCY_LIMIT` | `0` | Maximum JSON-RPC calls that read source ClickHouse at once. `0` turns the limit off. Calls answered from a cache never wait for it. See "Request admission". |
 | `--rpc-backend-queue-timeout-ms` | `RPC_BACKEND_QUEUE_TIMEOUT_MS` | `250` | Longest wait for a backend permit. A call still waiting is shed with the error its method returns when ClickHouse fails. Used only when `RPC_BACKEND_CONCURRENCY_LIMIT` is set; keep it below `CLICKHOUSE_QUERY_TIMEOUT_MS`. |
+| `--get-block-queue-max-pending` | `GET_BLOCK_QUEUE_MAX_PENDING` | `0` | Maximum `getBlock` requests that load or hold a payload while they wait for a hydration permit. `0` turns the limit off. See "getBlock queue". |
+| `--get-block-queue-max-pending-bytes` | `GET_BLOCK_QUEUE_MAX_PENDING_BYTES` | `0` | Maximum approximate payload bytes that those requests hold. `0` turns the limit off. |
+| `--get-block-queue-min-remaining-ms` | `GET_BLOCK_QUEUE_MIN_REMAINING_MS` | `0` | Least request time left to start a `getBlock` payload load or permit wait. A permit wait ends when only this much time is left. `0` turns the check off. Must be below `RPC_REQUEST_TIMEOUT_MS`. |
 | `--get-block-response-cache-max-bytes` | `GET_BLOCK_RESPONSE_CACHE_MAX_BYTES` | `0` | Serialized finalized `getBlock` result byte budget. `0` disables the in-process cache. Actual RSS also includes cache metadata and in-flight values. |
 | `--get-transaction-primary-cache-max-bytes` | `GET_TRANSACTION_PRIMARY_CACHE_MAX_BYTES` | `0` | Approximate byte budget for `getTransaction` records served by primary ClickHouse. `0` disables the in-process cache. |
 | `--get-transaction-primary-cache-ttl-secs` | `GET_TRANSACTION_PRIMARY_CACHE_TTL_SECS` | `600` | Seconds a primary-served `getTransaction` record stays cached after insertion (1..=86400). |
@@ -1505,7 +1527,7 @@ Request-scoped metric families:
 - `superbank_rpc_envelope_seconds{method}` (histogram): time for the whole HTTP envelope, from handler entry (after the request body is read) through parsing, dispatch, HTTP status promotion and response headers. It ends when the response is handed to the server, before the body is written, so it does not include the time to send a large body. `rpc_response_time_seconds` stops at dispatch, so the difference is envelope overhead.
 - `superbank_rpc_response_bytes{method}` (histogram): uncompressed response body size in bytes, from `Content-Length` or the exact body size. Buckets are 1 KiB to 64 MiB in powers of 4 (`le` 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864).
 - Both envelope families carry only `method`, with no request-header labels: a supported method name, `unknown` for any other method string, `batch` for an array envelope, and `invalid` for a parse error or a request without a string `method`.
-- `rpc_admission_wait_seconds`, `rpc_inflight`, `rpc_backend_admission_total` and `rpc_backend_admission_wait_seconds` carry no request-header labels; see "Request admission".
+- `rpc_admission_wait_seconds`, `rpc_inflight`, `rpc_backend_admission_total`, `rpc_backend_admission_wait_seconds` and the `get_block_queue_*` families carry no request-header labels; see "Request admission".
 - `rpc_response_time_seconds`, `rpc_clickhouse_duration_seconds`, `rpc_envelope_seconds`, `disk_cache_key_seconds`, `head_cache_write_lock_hold_seconds`, `head_cache_freeze_prepare_seconds`, `head_cache_worker_wait_seconds`, `head_cache_commitment_wait_seconds`, `rpc_admission_wait_seconds`, `rpc_backend_admission_wait_seconds` and `hydration_permit_wait_seconds` use `le` 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1, 2.5, 5, 10 s. Only these eleven families use that set. `head_cache_reconnect_usable_seconds` uses `le` 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15, 30, 60, 120, 300, 600 s. `clickhouse_read_disconnect_probe_seconds`, `rpc_response_overhead_seconds`, `rpc_blocks_range_seconds`, `get_block_phase_seconds`, `rpc_signature_status_admission_seconds`, `disk_cache_write_latency_seconds`, `block_index_lookup_seconds` and `get_block_prebuild_event_age_seconds` keep the 13 `le` values without 0.15, 0.2, 0.3, 0.4 and 0.75. Histograms of counts and sizes have their own buckets.
 
 `getBlock` response-cache metrics:

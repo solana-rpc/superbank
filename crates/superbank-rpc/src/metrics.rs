@@ -98,6 +98,12 @@ struct GetBlockNotFoundLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct GetBlockQueueRejectLabels {
+    reason: &'static str,
+    stage: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct BackendAdmissionLabels {
     operation: &'static str,
     outcome: &'static str,
@@ -819,6 +825,9 @@ pub struct Metrics {
     get_block_response_cache_entries: Gauge,
     get_block_response_cache_weighted_bytes: Gauge,
     get_block_response_cache_max_bytes: Gauge,
+    get_block_queue_rejections: Family<GetBlockQueueRejectLabels, Counter>,
+    get_block_queue_pending: Gauge,
+    get_block_queue_pending_bytes: Gauge,
     get_transaction_primary_cache_access: Family<OperationOutcomeLabels, Counter>,
     get_transaction_primary_cache_entries: Gauge,
     get_transaction_primary_cache_weighted_bytes: Gauge,
@@ -1051,6 +1060,9 @@ impl Metrics {
         let get_block_response_cache_entries = Gauge::default();
         let get_block_response_cache_weighted_bytes = Gauge::default();
         let get_block_response_cache_max_bytes = Gauge::default();
+        let get_block_queue_rejections = Family::default();
+        let get_block_queue_pending = Gauge::default();
+        let get_block_queue_pending_bytes = Gauge::default();
         let get_transaction_primary_cache_access = Family::default();
         let get_transaction_primary_cache_entries = Gauge::default();
         let get_transaction_primary_cache_weighted_bytes = Gauge::default();
@@ -1390,6 +1402,21 @@ impl Metrics {
             "get_block_response_cache_max_bytes",
             "Configured serialized getBlock response cache byte budget",
             get_block_response_cache_max_bytes.clone(),
+        );
+        registry.register(
+            "get_block_queue_rejections",
+            "getBlock work shed by the getBlock queue, by limit and by where it was shed",
+            get_block_queue_rejections.clone(),
+        );
+        registry.register(
+            "get_block_queue_pending",
+            "getBlock builds that load or hold a payload and wait for a hydration permit",
+            get_block_queue_pending.clone(),
+        );
+        registry.register(
+            "get_block_queue_pending_bytes",
+            "Approximate payload bytes that pending getBlock builds hold",
+            get_block_queue_pending_bytes.clone(),
         );
         registry.register(
             "get_transaction_primary_cache_access",
@@ -2007,6 +2034,9 @@ impl Metrics {
             get_block_response_cache_entries,
             get_block_response_cache_weighted_bytes,
             get_block_response_cache_max_bytes,
+            get_block_queue_rejections,
+            get_block_queue_pending,
+            get_block_queue_pending_bytes,
             get_transaction_primary_cache_access,
             get_transaction_primary_cache_entries,
             get_transaction_primary_cache_weighted_bytes,
@@ -2979,6 +3009,31 @@ pub(crate) fn transactions_for_address_block_time_slot_bounds(outcome: &'static 
 pub(crate) fn get_block_response_cache_state(entries: u64, bytes: u64, max_bytes: u64) {
     let metrics = metrics();
     metrics.get_block_response_cache_state(entries, bytes, max_bytes);
+}
+
+/// Only static labels, so captured request headers never multiply the series.
+pub(crate) fn get_block_queue_rejection(reason: &'static str, stage: &'static str) {
+    metrics()
+        .get_block_queue_rejections
+        .get_or_create(&GetBlockQueueRejectLabels { reason, stage })
+        .inc();
+}
+
+pub(crate) fn get_block_queue_pending(count_delta: i64, bytes_delta: i64) {
+    let metrics = metrics();
+    metrics.get_block_queue_pending.inc_by(count_delta);
+    metrics.get_block_queue_pending_bytes.inc_by(bytes_delta);
+}
+
+#[cfg(test)]
+pub(crate) fn get_block_queue_rejection_count_for_tests(
+    reason: &'static str,
+    stage: &'static str,
+) -> u64 {
+    metrics()
+        .get_block_queue_rejections
+        .get_or_create(&GetBlockQueueRejectLabels { reason, stage })
+        .get()
 }
 
 pub(crate) fn get_transaction_primary_cache_access(outcome: &'static str) {

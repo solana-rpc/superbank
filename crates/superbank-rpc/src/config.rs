@@ -80,6 +80,20 @@ pub struct RpcConfig {
     #[arg(long, env = "RPC_BACKEND_QUEUE_TIMEOUT_MS", default_value_t = 250)]
     pub(crate) rpc_backend_queue_timeout_ms: u64,
 
+    /// Maximum getBlock builds that load or hold a payload while they wait for a hydration
+    /// permit; zero disables the limit.
+    #[arg(long, env = "GET_BLOCK_QUEUE_MAX_PENDING", default_value_t = 0)]
+    pub(crate) get_block_queue_max_pending: usize,
+
+    /// Maximum approximate payload bytes those getBlock builds hold; zero disables the limit.
+    #[arg(long, env = "GET_BLOCK_QUEUE_MAX_PENDING_BYTES", default_value_t = 0)]
+    pub(crate) get_block_queue_max_pending_bytes: u64,
+
+    /// Least request time left to start a getBlock payload load or permit wait (milliseconds);
+    /// zero disables the check.
+    #[arg(long, env = "GET_BLOCK_QUEUE_MIN_REMAINING_MS", default_value_t = 0)]
+    pub(crate) get_block_queue_min_remaining_ms: u64,
+
     /// Maximum serialized getBlock result bytes retained in memory; zero disables the cache.
     #[arg(long, env = "GET_BLOCK_RESPONSE_CACHE_MAX_BYTES", default_value_t = 0)]
     pub(crate) get_block_response_cache_max_bytes: u64,
@@ -1472,6 +1486,27 @@ mod config_tests {
         let cfg = RpcConfig::parse_from(["superbank-rpc", "--rpc-backend-queue-timeout-ms", "50"]);
         assert_eq!(cfg.rpc_backend_concurrency_limit, 64);
         assert_eq!(cfg.rpc_backend_queue_timeout_ms, 50);
+    }
+
+    #[test]
+    fn get_block_queue_defaults_leave_it_off() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.get_block_queue_max_pending, 0);
+        assert_eq!(cfg.get_block_queue_max_pending_bytes, 0);
+        assert_eq!(cfg.get_block_queue_min_remaining_ms, 0);
+
+        let _bytes = EnvVarGuard::set("GET_BLOCK_QUEUE_MAX_PENDING_BYTES", "1073741824");
+        let cfg = RpcConfig::parse_from([
+            "superbank-rpc",
+            "--get-block-queue-max-pending",
+            "64",
+            "--get-block-queue-min-remaining-ms",
+            "2000",
+        ]);
+        assert_eq!(cfg.get_block_queue_max_pending, 64);
+        assert_eq!(cfg.get_block_queue_max_pending_bytes, 1 << 30);
+        assert_eq!(cfg.get_block_queue_min_remaining_ms, 2_000);
     }
 
     #[test]

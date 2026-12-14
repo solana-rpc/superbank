@@ -198,6 +198,7 @@ fn test_state_with_token_owner_activity_available(available: bool) -> Arc<AppSta
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
@@ -313,6 +314,7 @@ pub(crate) fn test_state_with_clickhouse_url(clickhouse_url: &str) -> Arc<AppSta
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
@@ -382,6 +384,7 @@ async fn test_state_with_clickhouse_cached_signature_slot(
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
@@ -443,6 +446,7 @@ fn test_state_with_head_cache(head_cache: Arc<HeadCache>) -> Arc<AppState> {
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
@@ -505,6 +509,7 @@ fn test_state_with_head_cache_and_clickhouse_url(
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
@@ -574,6 +579,7 @@ async fn test_state_with_head_cache_and_cached_signature_slot(
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
@@ -8328,6 +8334,8 @@ mod agave43_cached_encoding;
 mod get_block_footer;
 #[cfg(feature = "grpc-head-cache")]
 mod get_block_head_proof;
+#[cfg(feature = "grpc-head-cache")]
+mod get_block_queue;
 #[cfg(feature = "grpc-head-cache")]
 mod get_block_recent_store;
 #[cfg(feature = "grpc-head-cache")]

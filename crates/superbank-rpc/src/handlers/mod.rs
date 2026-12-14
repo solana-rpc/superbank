@@ -1081,6 +1081,9 @@ async fn dispatch_json_rpc_request(
     });
     let dispatch =
         crate::admission::backend_request_scope(backend_admission, mark_handler_polls(dispatch));
+    // A batch item keeps the deadline of its batch envelope.
+    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let dispatch = crate::admission::deadline::with_request_deadline(deadline, dispatch);
     let result = if let Some(timeout) = timeout {
         match tokio::time::timeout(timeout, dispatch).await {
             Ok(result) => result,
@@ -1269,6 +1272,7 @@ async fn execute_batch_requests(
     state: Arc<AppState>,
     request_metric_labels: metrics::RequestHeaderMetricLabels,
     requests: Vec<Value>,
+    deadline: tokio::time::Instant,
 ) -> Result<Response, StatusCode> {
     let batch_len = requests.len();
     let parallelism = state.rpc_batch_concurrency_limit.max(1).min(batch_len);
@@ -1312,7 +1316,10 @@ async fn execute_batch_requests(
                         response_header_metrics_context,
                         metrics::with_request_metric_labels(
                             request_metric_labels,
-                            Box::pin(dispatch_json_rpc_request(state, dispatch_request, None)),
+                            crate::admission::deadline::with_request_deadline(
+                                Some(deadline),
+                                Box::pin(dispatch_json_rpc_request(state, dispatch_request, None)),
+                            ),
                         ),
                     )
                     .await
@@ -1399,9 +1406,10 @@ async fn handle_batch_request(
         }
 
         let timeout = state.rpc_request_timeout;
-        match tokio::time::timeout(
-            timeout,
-            execute_batch_requests(state, request_metric_labels, requests),
+        let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(
+            deadline,
+            execute_batch_requests(state, request_metric_labels, requests, deadline),
         )
         .await
         {

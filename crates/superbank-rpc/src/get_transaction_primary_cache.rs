@@ -132,7 +132,7 @@ fn record_weight(record: &StoredTransactionRecord) -> u32 {
 }
 
 #[allow(clippy::ptr_arg)] // capacity, not length, is what is resident
-fn vec_bytes<T>(values: &Vec<T>) -> usize {
+pub(crate) fn vec_bytes<T>(values: &Vec<T>) -> usize {
     values.capacity().saturating_mul(size_of::<T>())
 }
 
@@ -144,14 +144,14 @@ fn nested_bytes<T>(values: &Vec<Vec<T>>) -> usize {
 }
 
 #[allow(clippy::ptr_arg)] // capacity, not length, is what is resident
-fn strings_bytes(values: &Vec<String>) -> usize {
+pub(crate) fn strings_bytes(values: &Vec<String>) -> usize {
     values.iter().fold(vec_bytes(values), |sum, value| {
         sum.saturating_add(value.capacity())
     })
 }
 
 #[allow(clippy::ptr_arg)] // capacity, not length, is what is resident
-fn optional_strings_bytes(values: &Vec<Option<String>>) -> usize {
+pub(crate) fn optional_strings_bytes(values: &Vec<Option<String>>) -> usize {
     values.iter().fold(vec_bytes(values), |sum, value| {
         sum.saturating_add(value.as_ref().map_or(0, String::capacity))
     })

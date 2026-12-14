@@ -25,6 +25,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{error, warn};
 
 use super::block_ranges::{RangeObservation, get_block_slots_response_for_range, resolve_range};
+use crate::admission::get_block_queue::{self, GetBlockOverload, PendingGetBlock, payload_bytes};
 use crate::block_response_cache::BlockResponseCacheKey;
 use crate::clickhouse::{
     BlockFooterRecord, InflationRewardAnswer, InflationRewardLookupOutcome, InflationRewardRecord,
@@ -141,6 +142,7 @@ impl GetBlockFetchPlan {
 #[derive(Debug)]
 enum BlockResultBuildError {
     UnsupportedTransactionVersion(u8),
+    Overloaded(GetBlockOverload),
     Failed(String),
 }
 
@@ -149,6 +151,34 @@ struct BlockResponseOptions {
     timings: Option<QueryTimings>,
     /// The hydration class of the tier that read the block.
     class: HydrationClass,
+    /// The request's getBlock queue entry; the loaded payload is charged to it.
+    queued: Option<PendingGetBlock>,
+}
+
+/// Enters the getBlock queue before the first payload load that needs a hydration permit, and
+/// checks the deadline again before each later load.
+fn enter_get_block_queue(
+    state: &AppState,
+    fetch_plan: GetBlockFetchPlan,
+    queued: &mut Option<PendingGetBlock>,
+) -> Result<(), GetBlockOverload> {
+    match queued {
+        Some(entry) => entry.check_deadline(),
+        None if fetch_plan.needs_blocking_hydration() => {
+            *queued = Some(state.get_block_queue.enter()?);
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+fn get_block_overload_response(
+    id: Value,
+    route: &mut RouteMetric,
+    overload: GetBlockOverload,
+) -> Response {
+    route.rpc_error();
+    get_block_queue::overload_response(id, overload)
 }
 
 /// Metadata-only requests do not fetch transactions and cannot validate their count.
@@ -1381,6 +1411,8 @@ struct BlockHydrationPermits {
     parallelism: usize,
     /// A permit the caller already holds; without one the first permit is awaited.
     lead: Option<BlockPermit>,
+    /// Bounds the wait for the first permit and leaves the getBlock queue when it ends.
+    queued: Option<PendingGetBlock>,
 }
 
 impl BlockHydrationPermits {
@@ -1389,6 +1421,7 @@ impl BlockHydrationPermits {
             source: BlockPermitSource::Shared(state.hydration.clone(), class),
             parallelism: state.get_block_hydration_parallelism,
             lead: None,
+            queued: None,
         }
     }
 
@@ -1397,10 +1430,13 @@ impl BlockHydrationPermits {
         if let Some(lead) = self.lead.take() {
             return Ok(lead);
         }
+        let queued = self.queued.take();
         match &self.source {
             BlockPermitSource::Shared(admission, class) => {
                 let _wait = metrics::HydrationPermitWait::start("getBlock");
-                let permit = admission.acquire(*class).await;
+                let permit = get_block_queue::wait_for_permit(queued, admission.acquire(*class))
+                    .await
+                    .map_err(BlockResultBuildError::Overloaded)?;
                 Ok(BlockPermit::Shared { _permit: permit })
             }
             #[cfg(feature = "grpc-head-cache")]
@@ -1427,6 +1463,10 @@ impl BlockHydrationPermits {
                 .ok()
                 .map(|permit| BlockPermit::Prebuild { _permit: permit }),
         }
+    }
+
+    fn queued(self, queued: Option<PendingGetBlock>) -> Self {
+        Self { queued, ..self }
     }
 }
 
@@ -1575,6 +1615,7 @@ async fn respond_with_hydrated_block(
         cache_key,
         timings,
         class,
+        mut queued,
     } = options;
     if payload.metadata().slot != slot {
         warn!(
@@ -1599,11 +1640,15 @@ async fn respond_with_hydrated_block(
         }
     };
 
-    let build_result = build_block_result(
-        BlockHydrationPermits::shared(state, class),
-        payload,
-        fetch_plan,
-    );
+    if let Some(entry) = queued.as_mut()
+        && let Err(overload) = entry.charge(payload_bytes(&payload))
+    {
+        let mut resp = get_block_overload_response(id, route, overload);
+        attach_timings(&mut resp);
+        return Ok(resp);
+    }
+    let pool = BlockHydrationPermits::shared(state, class).queued(queued);
+    let build_result = build_block_result(pool, payload, fetch_plan);
 
     let cache_key_for_errors = cache_key.clone();
     let built = match cache_key {
@@ -1655,6 +1700,14 @@ async fn respond_with_hydrated_block(
             attach_timings(&mut resp);
             Ok(resp)
         }
+        Err(err) if matches!(err.as_ref(), BlockResultBuildError::Overloaded(_)) => {
+            let BlockResultBuildError::Overloaded(overload) = err.as_ref() else {
+                unreachable!()
+            };
+            let mut resp = get_block_overload_response(id, route, *overload);
+            attach_timings(&mut resp);
+            Ok(resp)
+        }
         Err(err) => {
             let BlockResultBuildError::Failed(message) = err.as_ref() else {
                 unreachable!()
@@ -1674,6 +1727,7 @@ impl From<BlockResultBuildError> for RecentBuildError {
             BlockResultBuildError::UnsupportedTransactionVersion(version) => {
                 Self::UnsupportedTransactionVersion(version)
             }
+            BlockResultBuildError::Overloaded(overload) => Self::Overloaded(overload),
             BlockResultBuildError::Failed(message) => Self::Failed(message),
         }
     }
@@ -1740,7 +1794,12 @@ async fn respond_from_recent_store(
         let key = key.clone();
         async move {
             let payload = recent_head_payload(&head, &key, commitment, body_plan)?;
-            let pool = BlockHydrationPermits::shared(&state, HydrationClass::Block);
+            let mut queued = None;
+            enter_get_block_queue(&state, body_plan, &mut queued)?;
+            if let Some(entry) = queued.as_mut() {
+                entry.charge(payload_bytes(&payload))?;
+            }
+            let pool = BlockHydrationPermits::shared(&state, HydrationClass::Block).queued(queued);
             build_block_result(pool, payload, body_plan)
                 .await
                 .map_err(RecentBuildError::from)
@@ -1770,6 +1829,9 @@ async fn respond_from_recent_store(
                 RecentBuildError::UnsupportedTransactionVersion(version) => {
                     BlockResultBuildError::UnsupportedTransactionVersion(*version)
                 }
+                RecentBuildError::Overloaded(overload) => {
+                    BlockResultBuildError::Overloaded(*overload)
+                }
                 RecentBuildError::Failed(message) => BlockResultBuildError::Failed(message.clone()),
             };
             route.source_head_cache();
@@ -1790,6 +1852,9 @@ async fn respond_from_recent_store(
                 unsupported_transaction_version_message(version),
                 None,
             )
+        }
+        Err(BlockResultBuildError::Overloaded(overload)) => {
+            get_block_overload_response(id, route, overload)
         }
         Err(BlockResultBuildError::Failed(message)) => {
             error!("Failed to build block {} response: {}", slot, message);
@@ -1814,6 +1879,7 @@ pub(crate) async fn prebuild_recent_block(
         source: BlockPermitSource::Prebuild(semaphore),
         parallelism: state.get_block_hydration_parallelism,
         lead: Some(BlockPermit::Prebuild { _permit: lead }),
+        queued: None,
     };
     let build = {
         let head = head.clone();
@@ -1969,6 +2035,8 @@ pub(crate) async fn handle_get_block(
         }
     }
 
+    // Only the payload loads below enter the getBlock queue; the cache hits above never do.
+    let mut queued = None;
     #[cfg(feature = "grpc-head-cache")]
     if let Some(cache) = state.head_cache.as_ref() {
         route.head_cache_read();
@@ -2003,6 +2071,10 @@ pub(crate) async fn handle_get_block(
 
             if block_payload_has_consistent_transaction_count(&payload) {
                 route.source_head_cache();
+                // The head read is in memory, so the request enters the queue after it.
+                if let Err(overload) = enter_get_block_queue(&state, fetch_plan, &mut queued) {
+                    return Ok(get_block_overload_response(id, &mut route, overload));
+                }
                 return respond_with_hydrated_block(
                     state.as_ref(),
                     id,
@@ -2017,6 +2089,7 @@ pub(crate) async fn handle_get_block(
                             .then(|| response_cache_key.clone()),
                         timings: None,
                         class: HydrationClass::Block,
+                        queued,
                     },
                 )
                 .await;
@@ -2035,6 +2108,9 @@ pub(crate) async fn handle_get_block(
     // chain, so the miss is answered without ClickHouse.
     #[cfg(feature = "disk-cache")]
     if let Some(disk) = state.disk_cache() {
+        if let Err(overload) = enter_get_block_queue(&state, fetch_plan, &mut queued) {
+            return Ok(get_block_overload_response(id, &mut route, overload));
+        }
         route.disk_cache_read();
         match disk
             .get_block(
@@ -2058,6 +2134,7 @@ pub(crate) async fn handle_get_block(
                         cache_key: uses_response_cache.then(|| response_cache_key.clone()),
                         timings: None,
                         class: HydrationClass::HistoricalBlock,
+                        queued,
                     },
                 )
                 .await;
@@ -2073,6 +2150,9 @@ pub(crate) async fn handle_get_block(
         }
     }
 
+    if let Err(overload) = enter_get_block_queue(&state, fetch_plan, &mut queued) {
+        return Ok(get_block_overload_response(id, &mut route, overload));
+    }
     route.source_clickhouse();
     let (block_payload_opt, timings) = match fetch_plan.transaction_details {
         TransactionDetails::None => match state
@@ -2202,6 +2282,7 @@ pub(crate) async fn handle_get_block(
             cache_key: uses_response_cache.then_some(response_cache_key),
             timings: Some(timings),
             class: HydrationClass::HistoricalBlock,
+            queued,
         },
     )
     .await
@@ -3429,6 +3510,7 @@ mod tests {
                             cache_key: None,
                             timings: None,
                             class: HydrationClass::HistoricalBlock,
+                            queued: None,
                         },
                     )
                     .await
@@ -3635,6 +3717,7 @@ mod tests {
                     cache_key: None,
                     timings: None,
                     class: HydrationClass::HistoricalBlock,
+                    queued: None,
                 },
             )
             .await
@@ -3720,6 +3803,7 @@ mod tests {
                                 rows_returned: 2,
                             }),
                             class: HydrationClass::HistoricalBlock,
+                            queued: None,
                         },
                     )
                     .await
@@ -3755,6 +3839,7 @@ mod tests {
                         cache_key: Some(key.clone()),
                         timings: None,
                         class: HydrationClass::HistoricalBlock,
+                        queued: None,
                     },
                 )
                 .await
@@ -3836,6 +3921,7 @@ mod tests {
                         cache_key: Some(key.clone()),
                         timings: None,
                         class: HydrationClass::HistoricalBlock,
+                        queued: None,
                     },
                 )
                 .await
