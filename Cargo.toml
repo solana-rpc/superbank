@@ -54,3 +54,8 @@ default-members = [
     "crates/superbank-solparq",
     "crates/superbank-verify",
 ]
+
+# Local copy of bs58 0.5.1, see third_party/bs58/README.md. It replaces bs58 for every crate in
+# this workspace, the Solana crates included.
+[patch.crates-io]
+bs58 = { path = "third_party/bs58" }
