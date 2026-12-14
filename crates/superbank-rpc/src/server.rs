@@ -34,6 +34,7 @@ use crate::config::{ClickHouseScope, ClickHouseTransport, RpcConfig};
 use crate::genesis;
 use crate::get_transaction_primary_cache::PrimaryTransactionCache;
 use crate::handlers::handle_json_rpc_with_headers;
+use crate::hydration_admission::{HydrationAdmission, HydrationLimits};
 use crate::metrics;
 use crate::metrics::metrics_handler;
 use crate::processing::ProcessingError;
@@ -222,6 +223,32 @@ fn validate_query_resource_limits(args: &RpcConfig) -> RpcResult<()> {
     Ok(())
 }
 
+fn hydration_admission(args: &RpcConfig) -> RpcResult<HydrationAdmission> {
+    let total = args.hydration_cpu_concurrency.max(1);
+    if args.hydration_transaction_reserve >= total {
+        return Err(RpcError::Config(
+            "HYDRATION_TRANSACTION_RESERVE must be below HYDRATION_CPU_CONCURRENCY".to_string(),
+        ));
+    }
+    let admission = HydrationAdmission::new(HydrationLimits {
+        total,
+        transaction_reserve: args.hydration_transaction_reserve,
+        get_block: args.get_block_hydration_max_permits,
+        historical: args.get_block_hydration_historical_permits,
+    });
+    let limits = admission.limits();
+    if limits != HydrationLimits::shared(total).effective() {
+        info!(
+            total = limits.total,
+            transaction_reserve = limits.transaction_reserve,
+            get_block = limits.get_block,
+            get_block_historical = limits.historical,
+            "Hydration permit classes enabled"
+        );
+    }
+    Ok(admission)
+}
+
 fn backend_admission(args: &RpcConfig) -> Option<Arc<BackendAdmission>> {
     let queue_timeout = Duration::from_millis(args.rpc_backend_queue_timeout_ms);
     let admission = BackendAdmission::new(args.rpc_backend_concurrency_limit, queue_timeout)?;
@@ -283,6 +310,7 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
         ));
     }
     validate_query_resource_limits(&args)?;
+    let hydration = hydration_admission(&args)?;
 
     if args.get_inflation_reward_max_addresses == 0 {
         warn!("getInflationReward address admission limit is disabled");
@@ -534,9 +562,7 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
             capture_x_subscription_id: args.metrics_capture_x_subscription_id(),
             capture_x_account_id: args.metrics_capture_x_account_id(),
         },
-        hydration_sem: Arc::new(tokio::sync::Semaphore::new(
-            args.hydration_cpu_concurrency.max(1),
-        )),
+        hydration,
         get_block_hydration_parallelism: args.get_block_hydration_parallelism.max(1),
         get_transaction_inline_hydration_max_bytes: args.get_transaction_inline_hydration_max_bytes,
         block_response_cache: BlockResponseCache::new(args.get_block_response_cache_max_bytes)
@@ -1154,6 +1180,7 @@ mod tests {
     };
     use crate::clickhouse::{RoutingScope, RoutingTransport};
     use crate::config::{ClickHouseScope, ClickHouseTransport, RpcConfig};
+    use crate::hydration_admission::HydrationLimits;
     use axum::{
         body::{Body, to_bytes},
         http::{Request, Response, header},
@@ -1352,6 +1379,31 @@ mod tests {
         assert!(super::validate_query_resource_limits(&cfg).is_err());
         cfg.get_signature_statuses_max_threads = 1;
         assert!(super::validate_query_resource_limits(&cfg).is_ok());
+    }
+
+    #[test]
+    fn hydration_reserve_must_leave_permits_for_other_requests() {
+        use clap::Parser;
+
+        let _env_lock = crate::config::ENV_TEST_LOCK.lock().expect("env lock");
+        let mut cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        let limits = super::hydration_admission(&cfg).expect("defaults").limits();
+        assert_eq!(limits, HydrationLimits::shared(8).effective());
+        cfg.hydration_transaction_reserve = 8;
+        assert!(super::hydration_admission(&cfg).is_err());
+        cfg.hydration_transaction_reserve = 2;
+        cfg.get_block_hydration_max_permits = 4;
+        cfg.get_block_hydration_historical_permits = 2;
+        let limits = super::hydration_admission(&cfg).expect("classes").limits();
+        assert_eq!(
+            limits,
+            HydrationLimits {
+                total: 8,
+                transaction_reserve: 2,
+                get_block: 4,
+                historical: 2,
+            }
+        );
     }
 
     #[test]

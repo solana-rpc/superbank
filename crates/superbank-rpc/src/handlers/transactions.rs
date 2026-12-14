@@ -35,6 +35,7 @@ use crate::handlers::{
     },
 };
 use crate::hydration::{TransactionHydrationError, hydrate_transaction_record};
+use crate::hydration_admission::HydrationClass;
 use crate::metrics;
 use crate::rpc::{
     json_rpc_error_response, json_rpc_internal_error_response, json_rpc_null_response,
@@ -468,15 +469,9 @@ pub(crate) async fn respond_with_hydrated_transaction(
             max_version,
         ))
     } else {
-        let permit = match state.acquire_hydration_permit(route.method()).await {
-            Ok(permit) => permit,
-            Err(_) => {
-                error!(signature = signature_str, "Hydration semaphore closed");
-                let mut resp = json_rpc_internal_error_response(id);
-                attach_timings(&mut resp);
-                return Ok(resp);
-            }
-        };
+        let permit = state
+            .acquire_hydration_permit(route.method(), HydrationClass::Transaction)
+            .await;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             hydrate_transaction_record(record.as_ref(), encoding, max_version)
@@ -1518,13 +1513,9 @@ pub(crate) async fn handle_get_transactions_for_address(
                     error: TransactionHydrationError,
                 }
 
-                let permit = match state.acquire_hydration_permit(route.method()).await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        error!(address, "Hydration semaphore closed");
-                        return Ok(json_rpc_internal_error_response(id));
-                    }
-                };
+                let permit = state
+                    .acquire_hydration_permit(route.method(), HydrationClass::Transaction)
+                    .await;
 
                 let max_supported_transaction_version = options.max_supported_transaction_version;
 
@@ -2176,15 +2167,9 @@ pub(crate) async fn handle_get_transactions_for_address(
         error: TransactionHydrationError,
     }
 
-    let permit = match state.acquire_hydration_permit(route.method()).await {
-        Ok(permit) => permit,
-        Err(_) => {
-            error!(address, "Hydration semaphore closed");
-            let mut resp = json_rpc_internal_error_response(id);
-            add_downstream_header(&mut resp, &timings);
-            return Ok(resp);
-        }
-    };
+    let permit = state
+        .acquire_hydration_permit(route.method(), HydrationClass::Transaction)
+        .await;
 
     let hydrated = match tokio::task::spawn_blocking(move || {
         let _permit = permit;

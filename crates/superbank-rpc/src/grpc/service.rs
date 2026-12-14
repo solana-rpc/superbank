@@ -28,6 +28,7 @@ use crate::grpc::wire::{
     AccountFilters, block_matches_account_filter, encode_block_response,
     encode_transaction_response, transaction_matches_stream_filter,
 };
+use crate::hydration_admission::HydrationClass;
 use crate::metrics;
 use crate::processing::ProcessingError;
 use crate::state::AppState;
@@ -312,9 +313,8 @@ async fn encode_block_response_blocking(
     transactions: Vec<StoredTransactionRecord>,
 ) -> Result<BlockResponse, Status> {
     let permit = state
-        .acquire_hydration_permit(STREAM_BLOCKS_METHOD)
-        .await
-        .map_err(|_| Status::new(Code::Internal, "hydration semaphore closed"))?;
+        .acquire_hydration_permit(STREAM_BLOCKS_METHOD, HydrationClass::Stream)
+        .await;
 
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -334,9 +334,8 @@ async fn encode_transaction_response_blocking(
     record: StoredTransactionRecord,
 ) -> Result<TransactionResponse, Status> {
     let permit = state
-        .acquire_hydration_permit(STREAM_TRANSACTIONS_METHOD)
-        .await
-        .map_err(|_| Status::new(Code::Internal, "hydration semaphore closed"))?;
+        .acquire_hydration_permit(STREAM_TRANSACTIONS_METHOD, HydrationClass::Stream)
+        .await;
 
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
