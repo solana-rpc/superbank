@@ -402,7 +402,7 @@ impl<'a, I: AsRef<[u8]>> EncodeBuilder<'a, I> {
         let input = self.input.as_ref();
         match self.check {
             Check::Disabled => output.encode_with(max_encoded_len(input.len()), |output| {
-                encode_into(input, output, self.alpha)
+                encode_slice_into(input, output, self.alpha)
             }),
             #[cfg(feature = "check")]
             Check::Enabled(version) => {
@@ -467,6 +467,90 @@ where
 
     output[..index].reverse();
     Ok(index)
+}
+
+/// Shortest input for the grouped encoder. Keys and signatures (32 and 64 bytes)
+/// stay on `encode_into`.
+#[cfg(feature = "alloc")]
+const GROUPED_MIN_LEN: usize = 65;
+
+/// Five Base58 digits per limb.
+#[cfg(feature = "alloc")]
+const LIMB_DIGITS: usize = 5;
+
+#[cfg(feature = "alloc")]
+const LIMB_BASE: u64 = 58u64.pow(LIMB_DIGITS as u32);
+
+fn encode_slice_into(input: &[u8], output: &mut [u8], alpha: &Alphabet) -> Result<usize> {
+    #[cfg(feature = "alloc")]
+    if input.len() >= GROUPED_MIN_LEN {
+        if let Some(len) = encode_grouped_into(input, output, alpha) {
+            return Ok(len);
+        }
+    }
+    encode_into(input, output, alpha)
+}
+
+/// Gives the same output as `encode_into`, with about 20 times fewer steps on long
+/// inputs. Returns `None` and writes nothing when `output` is too small.
+#[cfg(feature = "alloc")]
+fn encode_grouped_into(input: &[u8], output: &mut [u8], alpha: &Alphabet) -> Option<usize> {
+    let zeros = input.iter().take_while(|&&byte| byte == 0).count();
+    let significant = &input[zeros..];
+    // Least significant limb first. A byte needs log(256) / log(58^5) < 0.28 limbs.
+    let mut limbs: Vec<u32> = Vec::with_capacity(significant.len() * 7 / 25 + 1);
+    for chunk in significant.chunks(4) {
+        let shift = 8 * chunk.len();
+        // The carry stays below 2^shift, so `(limb << shift) + carry` fits in u64.
+        let mut carry = chunk
+            .iter()
+            .fold(0u64, |value, &byte| (value << 8) | u64::from(byte));
+        for limb in &mut limbs {
+            let value = (u64::from(*limb) << shift) + carry;
+            *limb = (value % LIMB_BASE) as u32;
+            carry = value / LIMB_BASE;
+        }
+        while carry != 0 {
+            limbs.push((carry % LIMB_BASE) as u32);
+            carry /= LIMB_BASE;
+        }
+    }
+
+    let top_digits = limbs.last().map_or(0, |&top| {
+        let mut digits = 1;
+        let mut word = top / 58;
+        while word != 0 {
+            digits += 1;
+            word /= 58;
+        }
+        digits
+    });
+    let len = zeros + limbs.len().saturating_sub(1) * LIMB_DIGITS + top_digits;
+    if len > output.len() {
+        return None;
+    }
+
+    let mut index = len;
+    let low_limbs = limbs.len().saturating_sub(1);
+    for &limb in &limbs[..low_limbs] {
+        let mut word = limb;
+        for _ in 0..LIMB_DIGITS {
+            index -= 1;
+            output[index] = alpha.encode[(word % 58) as usize];
+            word /= 58;
+        }
+    }
+    if let Some(&top) = limbs.last() {
+        let mut word = top;
+        while word != 0 {
+            index -= 1;
+            output[index] = alpha.encode[(word % 58) as usize];
+            word /= 58;
+        }
+    }
+    debug_assert_eq!(index, zeros);
+    output[..zeros].fill(alpha.encode[0]);
+    Some(len)
 }
 
 #[cfg(feature = "check")]
