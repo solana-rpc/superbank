@@ -1733,6 +1733,7 @@ async fn respond_from_recent_store(
     };
     let body_plan = fetch_plan.with_footer(false);
     let key = RecentBlockKey::new(body_plan.cache_key(slot, commitment), blockhash);
+    state.recent_block_responses.note_lookup(&key);
     let build = {
         let state = state.clone();
         let head = head.clone();

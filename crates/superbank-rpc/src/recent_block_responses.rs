@@ -5,11 +5,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use solana_commitment_config::CommitmentLevel;
 use solana_transaction_status::{TransactionDetails, UiTransactionEncoding};
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
+use tokio::task::JoinHandle;
 
 use crate::block_response_cache::BlockResponseCacheKey;
 use crate::head_cache::{HeadBankEvent, HeadBankEventKind, HeadCache, recv_bank_event};
@@ -150,6 +152,7 @@ pub(crate) struct RecentBlockResponses {
 struct Inner {
     max_bytes: u64,
     blocks: Mutex<Blocks>,
+    demand: ShapeDemand,
 }
 
 impl Inner {
@@ -241,6 +244,7 @@ impl RecentBlockResponses {
             Arc::new(Inner {
                 max_bytes,
                 blocks: Mutex::default(),
+                demand: ShapeDemand::default(),
             })
         });
         let store = Self { inner };
@@ -489,12 +493,234 @@ fn serde_value<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, String> {
         .map_err(|_| format!("unsupported value '{raw}'"))
 }
 
+/// Why a queued prebuild left the queue before it got a permit.
+pub(crate) mod queue_drop {
+    /// More than 8 newer slots were confirmed.
+    pub(crate) const LAGGING: &str = "lagging";
+    /// A fork replaced the block.
+    pub(crate) const DISCARDED: &str = "discarded";
+    /// The slot left the head, by retention or the end of a stream session.
+    pub(crate) const EVICTED: &str = "evicted";
+    /// The store missed head events.
+    pub(crate) const LAGGED: &str = "lagged";
+    /// The queue was full, so its oldest entry went.
+    pub(crate) const FULL: &str = "full";
+}
+
+/// Request lookups of a shape. Each lookup adds one, and the count halves every
+/// [`PREBUILD_DEMAND_HALF_LIFE`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Decaying {
+    count: f64,
+    at: Option<Instant>,
+}
+
+impl Decaying {
+    fn value(self, now: Instant) -> f64 {
+        let Some(at) = self.at else {
+            return 0.0;
+        };
+        let half_lives = now.saturating_duration_since(at).as_secs_f64()
+            / PREBUILD_DEMAND_HALF_LIFE.as_secs_f64();
+        self.count * 0.5_f64.powf(half_lives)
+    }
+
+    fn add(&mut self, now: Instant) {
+        self.count = self.value(now) + 1.0;
+        self.at = Some(now);
+    }
+}
+
+/// Request lookups per prebuild shape.
+#[derive(Default)]
+struct ShapeDemand(Vec<(PrebuildShape, Mutex<Decaying>)>);
+
+impl ShapeDemand {
+    fn new(shapes: &[PrebuildShape]) -> Self {
+        Self(
+            shapes
+                .iter()
+                .map(|shape| (*shape, Mutex::default()))
+                .collect(),
+        )
+    }
+
+    fn count(&self, shape: &PrebuildShape) -> Option<&Mutex<Decaying>> {
+        self.0
+            .iter()
+            .find(|(tracked, _)| tracked == shape)
+            .map(|(_, count)| count)
+    }
+}
+
+impl RecentBlockResponses {
+    /// Tracks request lookups of these prebuild shapes; see [`RecentBlockResponses::demand`].
+    pub(crate) fn with_prebuild_shapes(mut self, shapes: &[PrebuildShape]) -> Self {
+        if let Some(inner) = self.inner.as_mut().and_then(Arc::get_mut) {
+            inner.demand = ShapeDemand::new(shapes);
+        }
+        self
+    }
+
+    /// Counts a request lookup of `key` toward its shape, when that shape is prebuilt.
+    pub(crate) fn note_lookup(&self, key: &RecentBlockKey) {
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
+        let Some((_, count)) = inner
+            .demand
+            .0
+            .iter()
+            .find(|(shape, _)| shape.key(key.slot(), key.blockhash()) == *key)
+        else {
+            return;
+        };
+        count
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(Instant::now());
+    }
+
+    /// Recent request lookups of a prebuild shape, halved every [`PREBUILD_DEMAND_HALF_LIFE`].
+    pub(crate) fn demand(&self, shape: &PrebuildShape) -> f64 {
+        self.inner
+            .as_ref()
+            .and_then(|inner| inner.demand.count(shape))
+            .map_or(0.0, |count| {
+                count
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .value(Instant::now())
+            })
+    }
+}
+
+/// One shape of one confirmed block that waits for a prebuild permit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Queued {
+    slot: u64,
+    blockhash: [u8; 32],
+    /// Index into [`Prebuild::shapes`].
+    shape: usize,
+}
+
+/// Prebuilds that wait for a permit, by slot. The newest slot is served first, and at most
+/// `limit` entries are kept, so memory stays flat when events arrive faster than builds end.
+struct PrebuildQueue {
+    /// The value is when the head confirmed the block.
+    entries: Mutex<BTreeMap<Queued, Instant>>,
+    ready: Notify,
+    limit: usize,
+}
+
+impl PrebuildQueue {
+    fn new(limit: usize) -> Self {
+        Self {
+            entries: Mutex::default(),
+            ready: Notify::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<Queued, Instant>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds an entry, and drops the oldest when full. `false` if it was queued already.
+    fn push(&self, queued: Queued, at: Instant) -> bool {
+        let mut entries = self.lock();
+        if entries.contains_key(&queued) {
+            return false;
+        }
+        entries.insert(queued, at);
+        let mut full = 0;
+        while entries.len() > self.limit {
+            entries.pop_first();
+            full += 1;
+        }
+        metrics::get_block_prebuild_queue_depth(entries.len());
+        drop(entries);
+        dropped(queue_drop::FULL, full);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Removes the entries that `stale` matches.
+    fn remove(&self, reason: &'static str, stale: impl Fn(&Queued) -> bool) {
+        let mut entries = self.lock();
+        let before = entries.len();
+        entries.retain(|queued, _| !stale(queued));
+        let removed = before - entries.len();
+        metrics::get_block_prebuild_queue_depth(entries.len());
+        drop(entries);
+        dropped(reason, removed);
+    }
+
+    /// Takes the entry of the newest slot whose shape has the most `demand`; on a tie, the
+    /// shape listed first.
+    fn pop(&self, demand: &[f64]) -> Option<(Queued, Instant)> {
+        let mut entries = self.lock();
+        let newest = entries.last_key_value()?.0.slot;
+        let first = Queued {
+            slot: newest,
+            blockhash: [0; 32],
+            shape: 0,
+        };
+        let demand = |queued: &Queued| demand.get(queued.shape).copied().unwrap_or(0.0);
+        let best = entries
+            .range(first..)
+            .map(|(queued, _)| *queued)
+            .max_by(|a, b| {
+                demand(a)
+                    .total_cmp(&demand(b))
+                    .then_with(|| b.shape.cmp(&a.shape))
+            })?;
+        let at = entries.remove(&best)?;
+        metrics::get_block_prebuild_queue_depth(entries.len());
+        Some((best, at))
+    }
+
+    /// Returns once the queue holds an entry.
+    async fn wait(&self) {
+        loop {
+            let notified = self.ready.notified();
+            if !self.lock().is_empty() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn queued(&self) -> Vec<Queued> {
+        self.lock().keys().copied().collect()
+    }
+}
+
+/// Counts prebuilds that left the queue without a permit, as a drop and as a prebuild outcome.
+fn dropped(reason: &'static str, count: usize) {
+    if count > 0 {
+        metrics::get_block_prebuild_queue_drops(reason, count as u64);
+        metrics::get_block_recent_store_prebuilds(PREBUILD_QUEUE_DROPPED, count as u64);
+    }
+}
+
+/// The prebuild outcome of a queued entry that a [`queue_drop`] reason removed.
+const PREBUILD_QUEUE_DROPPED: &str = "queue_dropped";
+
+fn lagging(newest_confirmed: u64, slot: u64) -> bool {
+    newest_confirmed > slot.saturating_add(PREBUILD_MAX_LAG_SLOTS)
+}
+
 /// Shapes built on each Confirmed event, on permits separate from `HYDRATION_CPU_CONCURRENCY`.
 #[derive(Clone)]
 pub(crate) struct Prebuild {
     shapes: Arc<[PrebuildShape]>,
     permits: Arc<Semaphore>,
     newest_confirmed: Arc<AtomicU64>,
+    /// Lookups a shape needs in [`RecentBlockResponses::demand`]; zero builds every shape.
+    min_demand: u32,
+    queue: Arc<PrebuildQueue>,
 }
 
 impl Prebuild {
@@ -503,72 +729,171 @@ impl Prebuild {
             shapes: shapes.into(),
             permits: Arc::new(Semaphore::new(concurrency.max(1))),
             newest_confirmed: Arc::default(),
+            min_demand: 0,
+            queue: Arc::new(PrebuildQueue::new(PREBUILD_QUEUE_DEFAULT_MAX_ENTRIES)),
         })
+    }
+
+    /// `GET_BLOCK_PREBUILD_MIN_DEMAND`.
+    pub(crate) fn with_min_demand(mut self, min_demand: u32) -> Self {
+        self.min_demand = min_demand;
+        self
+    }
+
+    /// `GET_BLOCK_PREBUILD_QUEUE_MAX_ENTRIES`.
+    pub(crate) fn with_queue_limit(mut self, limit: usize) -> Self {
+        self.queue = Arc::new(PrebuildQueue::new(limit));
+        self
+    }
+
+    /// Queues the shapes of a confirmed block and drops queued entries that the event ends.
+    fn apply_event(&self, store: &RecentBlockResponses, event: HeadBankEvent) {
+        match event.kind {
+            HeadBankEventKind::Finalized => {}
+            HeadBankEventKind::Discarded => self.queue.remove(queue_drop::DISCARDED, |queued| {
+                queued.slot == event.slot && queued.blockhash == event.blockhash
+            }),
+            // As in the store: the slot left the head, and so did every older slot.
+            HeadBankEventKind::Evicted => self
+                .queue
+                .remove(queue_drop::EVICTED, |queued| queued.slot <= event.slot),
+            // As in the store: only this slot left the head.
+            HeadBankEventKind::Reset => self
+                .queue
+                .remove(queue_drop::EVICTED, |queued| queued.slot == event.slot),
+            HeadBankEventKind::Confirmed => self.enqueue(store, event),
+        }
+    }
+
+    fn enqueue(&self, store: &RecentBlockResponses, event: HeadBankEvent) {
+        metrics::get_block_prebuild_event_age(PREBUILD_AGE_RECEIVED, event.at.elapsed());
+        let newest = self
+            .newest_confirmed
+            .fetch_max(event.slot, Ordering::Relaxed)
+            .max(event.slot);
+        self.queue
+            .remove(queue_drop::LAGGING, |queued| lagging(newest, queued.slot));
+        for (index, shape) in self.shapes.iter().enumerate() {
+            let queued = Queued {
+                slot: event.slot,
+                blockhash: event.blockhash,
+                shape: index,
+            };
+            let outcome = if lagging(newest, event.slot) {
+                "skipped_lagging"
+            } else if store.contains(&shape.key(event.slot, event.blockhash)) {
+                "present"
+            } else if store.demand(shape) < f64::from(self.min_demand) {
+                "skipped_demand"
+            } else if self.queue.push(queued, event.at) {
+                continue;
+            } else {
+                "present"
+            };
+            metrics::get_block_recent_store_prebuild(outcome);
+        }
     }
 }
 
-/// Applies head bank events to the store and prebuilds confirmed blocks.
+/// Queued prebuilds kept at most by default. Lagging entries leave the queue first, so this
+/// only bounds memory, for example under many forks.
+pub(crate) const PREBUILD_QUEUE_DEFAULT_MAX_ENTRIES: usize = 256;
+
+/// A shape's request count halves over this time.
+pub(crate) const PREBUILD_DEMAND_HALF_LIFE: Duration = Duration::from_secs(60);
+
+/// `stage` of the event age when the store task receives a Confirmed event.
+const PREBUILD_AGE_RECEIVED: &str = "received";
+/// `stage` of the event age when a queued prebuild gets its permit.
+const PREBUILD_AGE_PERMIT: &str = "permit";
+
+/// Aborts the task when dropped.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Applies head bank events to the store and queues prebuilds of confirmed blocks.
 pub(crate) async fn run(
     state: Arc<AppState>,
     head: Arc<HeadCache>,
     mut events: broadcast::Receiver<HeadBankEvent>,
     prebuild: Option<Prebuild>,
 ) {
+    // Started builds run in their own tasks; only the dispatcher stops with this loop.
+    let _dispatcher = prebuild.clone().map(|prebuild| {
+        AbortOnDrop(tokio::spawn(dispatch(
+            state.clone(),
+            head.clone(),
+            prebuild,
+        )))
+    });
     loop {
         let event = match recv_bank_event(&mut events).await {
             Ok(event) => event,
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 state.recent_block_responses.clear("lagged");
+                if let Some(prebuild) = prebuild.as_ref() {
+                    prebuild.queue.remove(queue_drop::LAGGED, |_| true);
+                }
                 continue;
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
         state.recent_block_responses.apply_event(event);
-        if event.kind != HeadBankEventKind::Confirmed {
-            continue;
-        }
         if let Some(prebuild) = prebuild.as_ref() {
-            prebuild
-                .newest_confirmed
-                .fetch_max(event.slot, Ordering::Relaxed);
-            tokio::spawn(prebuild_block(
-                state.clone(),
-                head.clone(),
-                event,
-                prebuild.clone(),
-            ));
+            prebuild.apply_event(&state.recent_block_responses, event);
         }
     }
 }
 
-async fn prebuild_block(
-    state: Arc<AppState>,
-    head: Arc<HeadCache>,
-    event: HeadBankEvent,
-    prebuild: Prebuild,
-) {
-    for shape in prebuild.shapes.iter().copied() {
-        let outcome = prebuild_shape(&state, &head, event, shape, &prebuild).await;
-        metrics::get_block_recent_store_prebuild(outcome);
+/// Gives each free prebuild permit to the newest queued entry.
+async fn dispatch(state: Arc<AppState>, head: Arc<HeadCache>, prebuild: Prebuild) {
+    loop {
+        prebuild.queue.wait().await;
+        let Ok(permit) = prebuild.permits.clone().acquire_owned().await else {
+            return;
+        };
+        let demand: Vec<f64> = prebuild
+            .shapes
+            .iter()
+            .map(|shape| state.recent_block_responses.demand(shape))
+            .collect();
+        let Some((queued, at)) = prebuild.queue.pop(&demand) else {
+            continue;
+        };
+        metrics::get_block_prebuild_event_age(PREBUILD_AGE_PERMIT, at.elapsed());
+        let state = state.clone();
+        let head = head.clone();
+        let prebuild = prebuild.clone();
+        tokio::spawn(async move {
+            let shape = prebuild.shapes[queued.shape];
+            let outcome = prebuild_shape(&state, &head, queued, shape, &prebuild, permit).await;
+            metrics::get_block_recent_store_prebuild(outcome);
+        });
     }
 }
 
+/// Builds one queued shape on `permit`, after the same checks as when it was queued.
 async fn prebuild_shape(
     state: &Arc<AppState>,
     head: &Arc<HeadCache>,
-    event: HeadBankEvent,
+    queued: Queued,
     shape: PrebuildShape,
     prebuild: &Prebuild,
+    permit: OwnedSemaphorePermit,
 ) -> &'static str {
-    let key = shape.key(event.slot, event.blockhash);
+    let key = shape.key(queued.slot, queued.blockhash);
     if state.recent_block_responses.contains(&key) {
         return "present";
     }
-    let Ok(permit) = prebuild.permits.clone().acquire_owned().await else {
-        return "dropped";
-    };
-    let newest = prebuild.newest_confirmed.load(Ordering::Relaxed);
-    if newest > event.slot.saturating_add(PREBUILD_MAX_LAG_SLOTS) {
+    if lagging(
+        prebuild.newest_confirmed.load(Ordering::Relaxed),
+        queued.slot,
+    ) {
         return "skipped_lagging";
     }
     if head.latest_slot() == 0 {
@@ -610,6 +935,7 @@ mod tests {
             slot,
             blockhash: [hash; 32],
             kind,
+            at: Instant::now(),
         }
     }
 
@@ -944,6 +1270,117 @@ mod tests {
         assert!(Prebuild::new(Vec::new(), 1).is_none());
     }
 
+    fn queued(slot: u64, hash: u8, shape: usize) -> Queued {
+        Queued {
+            slot,
+            blockhash: [hash; 32],
+            shape,
+        }
+    }
+
+    #[test]
+    fn prebuild_queue_serves_the_newest_slot_first_then_the_shape_in_demand() {
+        let queue = PrebuildQueue::new(16);
+        let at = Instant::now();
+        for (slot, shape) in [(10, 0), (12, 0), (11, 0), (12, 1), (11, 1)] {
+            assert!(queue.push(queued(slot, 1, shape), at));
+        }
+        assert!(!queue.push(queued(12, 1, 0), at), "already queued");
+        let order: Vec<_> = std::iter::from_fn(|| queue.pop(&[1.0, 5.0]))
+            .map(|(queued, _)| (queued.slot, queued.shape))
+            .collect();
+        assert_eq!(order, [(12, 1), (12, 0), (11, 1), (11, 0), (10, 0)]);
+
+        // On equal demand, the shape listed first goes first.
+        queue.push(queued(13, 1, 1), at);
+        queue.push(queued(13, 1, 0), at);
+        assert_eq!(queue.pop(&[0.0, 0.0]).unwrap().0, queued(13, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn prebuild_queue_stays_bounded_when_events_outrun_builds() {
+        use HeadBankEventKind::{Confirmed, Discarded, Evicted, Reset};
+        let store = RecentBlockResponses::new(1024);
+        let shapes = parse_prebuild_shapes("rewards=false,transactionDetails=signatures")
+            .unwrap()
+            .0;
+        let prebuild = Prebuild::new(shapes, 1).unwrap().with_queue_limit(32);
+        // No permit comes free, as while a heavy block builds.
+        let _building = prebuild.permits.clone().acquire_owned().await.unwrap();
+        let drops = |reason| metrics::get_block_prebuild_queue_drops_count(reason);
+        let (lagging, full) = (drops(queue_drop::LAGGING), drops(queue_drop::FULL));
+
+        for slot in 1..=10_000 {
+            prebuild.apply_event(&store, event(slot, 1, Confirmed));
+        }
+        // Two shapes of the newest slot and of the 8 slots below it.
+        assert_eq!(prebuild.queue.queued().len(), 18);
+        assert!(drops(queue_drop::LAGGING) >= lagging + 2 * (10_000 - 9));
+
+        // Forks of one slot fill the queue to its limit, and the oldest entries leave.
+        for hash in 0..=u8::MAX {
+            prebuild.apply_event(&store, event(10_000, hash, Confirmed));
+        }
+        let entries = prebuild.queue.queued();
+        assert_eq!(entries.len(), 32);
+        assert!(entries.iter().all(|queued| queued.slot == 10_000));
+        assert!(drops(queue_drop::FULL) >= full + 18 + 2 * 255 - 32);
+
+        prebuild.apply_event(&store, event(10_000, u8::MAX, Discarded));
+        assert_eq!(prebuild.queue.queued().len(), 30, "both shapes of the fork");
+        // A reset drops only its own slot.
+        prebuild.apply_event(&store, event(9_999, 1, Confirmed));
+        prebuild.apply_event(&store, event(10_000, 0, Reset));
+        let kept = prebuild.queue.queued();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|queued| queued.slot == 9_999));
+        prebuild.apply_event(&store, event(10_000, 0, Evicted));
+        assert!(prebuild.queue.queued().is_empty());
+
+        let exported = String::from_utf8(metrics::export_metrics().unwrap()).unwrap();
+        let received = "superbank_get_block_prebuild_event_age_seconds_count{stage=\"received\"}";
+        assert!(exported.contains(received));
+    }
+
+    #[test]
+    fn demand_halves_every_half_life() {
+        let now = Instant::now();
+        let mut count = Decaying::default();
+        assert_eq!(count.value(now), 0.0);
+        count.add(now);
+        count.add(now);
+        assert_eq!(count.value(now), 2.0);
+        assert!((count.value(now + PREBUILD_DEMAND_HALF_LIFE) - 1.0).abs() < 1e-9);
+        assert!((count.value(now + 2 * PREBUILD_DEMAND_HALF_LIFE) - 0.5).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn prebuild_queues_only_shapes_with_recent_demand() {
+        let shapes = parse_prebuild_shapes("rewards=false,transactionDetails=signatures")
+            .unwrap()
+            .0;
+        let store = RecentBlockResponses::new(1024).with_prebuild_shapes(&shapes);
+        for _ in 0..3 {
+            store.note_lookup(&shapes[0].key(7, [1; 32]));
+        }
+        store.note_lookup(&shapes[1].key(5, [2; 32]));
+        // A shape that is not prebuilt is not tracked.
+        store.note_lookup(&key(7, 1));
+        assert!((store.demand(&shapes[0]) - 3.0).abs() < 0.01);
+        assert!((store.demand(&shapes[1]) - 1.0).abs() < 0.01);
+
+        let skipped = metrics::get_block_recent_store_prebuild_count("skipped_demand");
+        let prebuild = Prebuild::new(shapes.clone(), 1).unwrap().with_min_demand(2);
+        prebuild.apply_event(&store, event(8, 1, HeadBankEventKind::Confirmed));
+        assert_eq!(prebuild.queue.queued(), [queued(8, 1, 0)]);
+        assert!(metrics::get_block_recent_store_prebuild_count("skipped_demand") > skipped);
+
+        // The default queues every shape, as before demand was tracked.
+        let every = Prebuild::new(shapes, 1).unwrap();
+        every.apply_event(&store, event(8, 1, HeadBankEventKind::Confirmed));
+        assert_eq!(every.queue.queued(), [queued(8, 1, 0), queued(8, 1, 1)]);
+    }
+
     #[tokio::test]
     async fn prebuild_skips_lagging_inactive_absent_and_present_blocks() {
         let head = Arc::new(HeadCache::new(32, 64));
@@ -955,8 +1392,15 @@ mod tests {
         }
         let shape = parse_prebuild_shapes("rewards=false").unwrap().0[0];
         let prebuild = Prebuild::new(vec![shape], 1).unwrap();
-        let confirmed = |slot| event(slot, 3, HeadBankEventKind::Confirmed);
-        let outcome = |slot| prebuild_shape(&state, &head, confirmed(slot), shape, &prebuild);
+        let outcome = async |slot| {
+            let permit = prebuild.permits.clone().acquire_owned().await.unwrap();
+            let queued = Queued {
+                slot,
+                blockhash: [3; 32],
+                shape: 0,
+            };
+            prebuild_shape(&state, &head, queued, shape, &prebuild, permit).await
+        };
 
         assert_eq!(outcome(60).await, "skipped_inactive");
         prebuild.newest_confirmed.store(60 + 9, Ordering::Relaxed);
