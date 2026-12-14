@@ -4,6 +4,8 @@ This directory is a copy of the [`bs58`](https://crates.io/crates/bs58) 0.5.1 so
 
 The root `Cargo.toml` uses it through `[patch.crates-io]`, so every crate in the workspace that depends on `bs58` 0.5 builds against this copy. This includes the Solana crates that encode instruction data for getBlock and getTransaction responses. The copy keeps the upstream `src/` files and features. It drops the upstream benches, tests, examples and dev-dependencies.
 
+cargo-audit skips a package that has no registry source. The Dependency Audit workflow adds the crates.io source to the `bs58` entry in its checkout of `Cargo.lock`, so RustSec advisories for `bs58` 0.5.1 still fail the job.
+
 ## Change from upstream
 
 Only `src/encode.rs` differs. For plain inputs of 65 bytes or more, `into_string()` and `into_vec()` read four bytes at a time into limbs of five Base58 digits. This takes about 20 times fewer steps than the upstream algorithm. The encoder allocates the output at its exact length.
