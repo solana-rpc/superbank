@@ -10,6 +10,7 @@ const AGE: u64 = 40_000;
 const ABOVE: &str = "27000.0";
 const UPTO: &str = "54000.0";
 const TIERS: [&str; 4] = ["recent_store", "head_cache", "disk_cache", "clickhouse"];
+const PENDING: Duration = Duration::from_millis(50);
 
 fn head_at_tip(slot: u64) -> Arc<HeadCache> {
     let cache = Arc::new(HeadCache::new(100_000, TEST_MAX_LIMIT as usize));
@@ -34,9 +35,13 @@ fn counts() -> [u64; 4] {
 }
 
 async fn get_block(state: &Arc<AppState>, slot: u64) -> Option<i32> {
+    get_block_with(state, slot, "none").await
+}
+
+async fn get_block_with(state: &Arc<AppState>, slot: u64, details: &str) -> Option<i32> {
     let params = vec![
         json!(slot),
-        json!({"commitment": "confirmed", "transactionDetails": "none", "rewards": false}),
+        json!({"commitment": "confirmed", "transactionDetails": details, "rewards": false}),
     ];
     let response = handle_get_block(state.clone(), json!(1), Some(params))
         .await
@@ -60,6 +65,24 @@ async fn slot_age_counts_each_request_once_under_the_tier_that_took_it() {
     // The head does not hold this slot and ClickHouse is unreachable: a failed request counts.
     assert_eq!(get_block(&state_with(0), SLOT + 1).await, Some(-32603));
     assert_eq!(counts(), [store + 1, head + 1, disk, clickhouse + 1]);
+
+    // The head lacks the one transaction of this block, so the store cannot build it. The
+    // request moves on to ClickHouse and counts there.
+    let state = state_with(64 << 20);
+    let mut metadata = base_block_record(SLOT).metadata;
+    metadata.executed_transaction_count = 1;
+    let head_cache = state.head_cache.as_ref().unwrap();
+    head_cache.note_block_metadata(metadata);
+    let failed = get_block_with(&state, SLOT, "signatures").await;
+    assert_eq!(failed, Some(-32603));
+    assert_eq!(counts(), [store + 1, head + 1, disk, clickhouse + 2]);
+
+    // A request dropped while it waits for a hydration permit counts under the tier it reached.
+    let mut state = state_with(0);
+    Arc::get_mut(&mut state).unwrap().hydration_sem = Arc::new(Semaphore::new(0));
+    let dropped = tokio::time::timeout(PENDING, get_block_with(&state, SLOT, "signatures")).await;
+    assert!(dropped.is_err());
+    assert_eq!(counts(), [store + 1, head + 2, disk, clickhouse + 2]);
 }
 
 #[tokio::test]
