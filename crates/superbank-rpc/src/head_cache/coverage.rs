@@ -169,6 +169,58 @@ impl HeadCoverage {
         }
     }
 
+    /// The verified chain below the newest valid finalized link, newest first.
+    pub(super) fn finalized_chain(&self) -> Vec<Link> {
+        self.nodes
+            .keys()
+            .rev()
+            .find(|slot| self.link(**slot, CommitmentLevel::Finalized).is_some())
+            .map_or_else(Vec::new, |slot| {
+                self.chain(*slot, CommitmentLevel::Finalized)
+            })
+    }
+
+    /// The valid link that this subscription published at `slot` as finalized.
+    pub(super) fn finalized_link(&self, slot: u64) -> Option<Link> {
+        self.link(slot, CommitmentLevel::Finalized)
+    }
+
+    /// Whether a finalized link above `anchor` names a parent that excludes `anchor`.
+    pub(super) fn bypasses(&self, anchor: Link) -> bool {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.nodes
+            .range((Excluded(anchor.slot), Unbounded))
+            .filter_map(|(slot, _)| self.link(*slot, CommitmentLevel::Finalized))
+            .any(|link| {
+                link.parent < anchor.slot
+                    || (link.parent == anchor.slot && link.parent_hash != anchor.hash)
+            })
+    }
+
+    pub(super) fn finalized_tip(&self) -> Option<u64> {
+        self.tips[rank(CommitmentLevel::Finalized)].map(|tip| tip.slot)
+    }
+
+    /// Adds `link` as finalized when this subscription has no node at its slot.
+    pub(super) fn restore(&mut self, link: Link) -> bool {
+        match self.nodes.entry(link.slot) {
+            std::collections::btree_map::Entry::Occupied(_) => false,
+            std::collections::btree_map::Entry::Vacant(vacant) => {
+                vacant.insert(Node {
+                    link: Some(link),
+                    commitment: Some(CommitmentLevel::Finalized),
+                    invalid: false,
+                });
+                true
+            }
+        }
+    }
+
+    /// Usable coverage: a trusted finalized tip, as `getBlocks` requires one.
+    pub(super) fn usable(&self, now: Instant) -> bool {
+        self.trusted_chain(CommitmentLevel::Finalized, now).is_ok()
+    }
+
     fn link(&self, slot: u64, commitment: CommitmentLevel) -> Option<Link> {
         let node = self.nodes.get(&slot)?;
         if node.invalid || !commitment_meets(node.commitment?, commitment) {
@@ -352,6 +404,40 @@ mod tests {
         state.observe(slot, CommitmentLevel::Finalized, now);
         state.publish(slot, CommitmentLevel::Finalized);
     }
+    #[test]
+    fn resume_helpers_find_the_chain_detect_a_bypass_and_restore_below_an_anchor() {
+        let now = Instant::now();
+        let mut old = HeadCoverage::default();
+        old.connect();
+        for (slot, parent) in [(10, 9), (11, 10), (12, 11)] {
+            add(&mut old, slot, parent, now);
+        }
+        let slots = |chain: Vec<Link>| chain.iter().map(|link| link.slot).collect::<Vec<_>>();
+        assert_eq!(slots(old.finalized_chain()), [12, 11, 10]);
+        assert!(!old.bypasses(link(12, 11)));
+        // A finalized child whose parent is below the anchor excludes the anchor.
+        add(&mut old, 14, 11, now);
+        assert!(old.bypasses(link(12, 11)));
+
+        let mut new = HeadCoverage::default();
+        new.connect();
+        add(&mut new, 12, 11, now);
+        add(&mut new, 13, 12, now);
+        assert_eq!(new.finalized_link(12), Some(link(12, 11)));
+        assert!(new.restore(link(11, 10)));
+        assert!(
+            !new.restore(link(12, 11)),
+            "a node of this subscription stays"
+        );
+        let (tip, proof) = new
+            .snapshot(10, None, CommitmentLevel::Finalized, now)
+            .unwrap();
+        assert_eq!((tip, proof.slots), (13, vec![11, 12, 13]));
+        assert!(new.usable(now));
+        new.disconnect();
+        assert!(!new.usable(now));
+    }
+
     #[test]
     fn genesis_and_maximum_slot_are_valid_inclusive_bounds() {
         let now = Instant::now();

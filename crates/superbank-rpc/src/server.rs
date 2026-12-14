@@ -465,6 +465,10 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
                     .with_commitment_wait(
                         Duration::from_millis(args.head_cache_commitment_wait_ms),
                         args.head_cache_commitment_wait_max_waiters,
+                    )
+                    .with_resume(
+                        args.head_cache_resume
+                            .then_some(args.head_cache_resume_max_replay_slots),
                     ),
             );
 

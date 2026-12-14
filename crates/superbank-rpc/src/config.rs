@@ -761,6 +761,21 @@ pub struct RpcConfig {
     pub(crate) head_cache_commitment_wait_max_waiters: usize,
 
     #[cfg(feature = "grpc-head-cache")]
+    /// Keep verified finalized head slots across a reconnect. The next subscription replays
+    /// from the newest one and must prove its blockhash before reads see the older slots.
+    #[arg(long, env = "HEAD_CACHE_RESUME", default_value_t = false)]
+    pub(crate) head_cache_resume: bool,
+
+    #[cfg(feature = "grpc-head-cache")]
+    /// Longest replay, in slots, that a resume asks for; a larger gap rebuilds the head clean.
+    #[arg(
+        long,
+        env = "HEAD_CACHE_RESUME_MAX_REPLAY_SLOTS",
+        default_value_t = 256
+    )]
+    pub(crate) head_cache_resume_max_replay_slots: u64,
+
+    #[cfg(feature = "grpc-head-cache")]
     /// Max gRPC decoding message size (bytes).
     #[arg(long, env = "GRPC_MAX_DECODING_BYTES", default_value_t = 67_108_864)]
     pub(crate) grpc_max_decoding_bytes: usize,
@@ -1732,15 +1747,21 @@ mod config_tests {
             assert_eq!(cfg.head_cache_commitment_wait_ms, 0);
             assert_eq!(cfg.head_cache_commitment_wait_max_waiters, 1024);
             assert_eq!(cfg.head_cache_max_per_address, 10_000);
+            assert!(!cfg.head_cache_resume);
+            assert_eq!(cfg.head_cache_resume_max_replay_slots, 256);
             let cfg = RpcConfig::parse_from([
                 "superbank-rpc",
                 "--head-cache-commitment-wait-ms=400",
                 "--head-cache-commitment-wait-max-waiters=8",
                 "--head-cache-max-per-address=2500",
+                "--head-cache-resume",
+                "--head-cache-resume-max-replay-slots=64",
             ]);
             assert_eq!(cfg.head_cache_commitment_wait_ms, 400);
             assert_eq!(cfg.head_cache_commitment_wait_max_waiters, 8);
             assert_eq!(cfg.head_cache_max_per_address, 2_500);
+            assert!(cfg.head_cache_resume);
+            assert_eq!(cfg.head_cache_resume_max_replay_slots, 64);
             assert!(RpcConfig::parse_from(["superbank-rpc"]).get_blocks_clamp_to_head_tip);
             let cfg =
                 RpcConfig::parse_from(["superbank-rpc", "--get-blocks-clamp-to-head-tip=false"]);
