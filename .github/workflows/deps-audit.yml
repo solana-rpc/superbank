@@ -21,6 +21,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
 
+      # cargo-audit skips a package with no registry source, so give the local bs58 copy the crates.io source.
+      - name: Mark the local bs58 copy as crates.io bs58
+        run: |
+          sed -i '/^name = "bs58"$/{n;N;/\nsource = /!s|\n|\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n|}' Cargo.lock
+          test "$(grep -c '^name = "bs58"$' Cargo.lock)" = "$(grep -A2 '^name = "bs58"$' Cargo.lock | grep -c '^source = ')"
+
       - name: Audit dependencies
         uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
         with:
