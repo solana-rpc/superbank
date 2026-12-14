@@ -313,9 +313,7 @@ impl<'a, I: AsRef<[u8]>> EncodeBuilder<'a, I> {
     /// ```
     #[cfg(feature = "alloc")]
     pub fn into_string(self) -> String {
-        let mut output = String::new();
-        self.onto(&mut output).unwrap();
-        output
+        String::from_utf8(self.into_vec()).unwrap()
     }
 
     /// Encode into a new owned vector.
@@ -328,6 +326,13 @@ impl<'a, I: AsRef<[u8]>> EncodeBuilder<'a, I> {
     /// ```
     #[cfg(feature = "alloc")]
     pub fn into_vec(self) -> Vec<u8> {
+        if matches!(self.check, Check::Disabled) {
+            let input = self.input.as_ref();
+            if input.len() >= GROUPED_MIN_LEN {
+                return encode_grouped(input, self.alpha);
+            }
+        }
+
         let mut output = Vec::new();
         self.onto(&mut output).unwrap();
         output
@@ -402,7 +407,7 @@ impl<'a, I: AsRef<[u8]>> EncodeBuilder<'a, I> {
         let input = self.input.as_ref();
         match self.check {
             Check::Disabled => output.encode_with(max_encoded_len(input.len()), |output| {
-                encode_slice_into(input, output, self.alpha)
+                encode_into(input, output, self.alpha)
             }),
             #[cfg(feature = "check")]
             Check::Enabled(version) => {
@@ -481,20 +486,9 @@ const LIMB_DIGITS: usize = 5;
 #[cfg(feature = "alloc")]
 const LIMB_BASE: u64 = 58u64.pow(LIMB_DIGITS as u32);
 
-fn encode_slice_into(input: &[u8], output: &mut [u8], alpha: &Alphabet) -> Result<usize> {
-    #[cfg(feature = "alloc")]
-    if input.len() >= GROUPED_MIN_LEN {
-        if let Some(len) = encode_grouped_into(input, output, alpha) {
-            return Ok(len);
-        }
-    }
-    encode_into(input, output, alpha)
-}
-
-/// Gives the same output as `encode_into`, with about 20 times fewer steps on long
-/// inputs. Returns `None` and writes nothing when `output` is too small.
+/// Encode into a new buffer. Caller-provided buffers use `encode_into` without scratch space.
 #[cfg(feature = "alloc")]
-fn encode_grouped_into(input: &[u8], output: &mut [u8], alpha: &Alphabet) -> Option<usize> {
+fn encode_grouped(input: &[u8], alpha: &Alphabet) -> Vec<u8> {
     let zeros = input.iter().take_while(|&&byte| byte == 0).count();
     let significant = &input[zeros..];
     // Least significant limb first. A byte needs log(256) / log(58^5) < 0.28 limbs.
@@ -526,9 +520,7 @@ fn encode_grouped_into(input: &[u8], output: &mut [u8], alpha: &Alphabet) -> Opt
         digits
     });
     let len = zeros + limbs.len().saturating_sub(1) * LIMB_DIGITS + top_digits;
-    if len > output.len() {
-        return None;
-    }
+    let mut output = alloc::vec![0; len];
 
     let mut index = len;
     let low_limbs = limbs.len().saturating_sub(1);
@@ -550,7 +542,7 @@ fn encode_grouped_into(input: &[u8], output: &mut [u8], alpha: &Alphabet) -> Opt
     }
     debug_assert_eq!(index, zeros);
     output[..zeros].fill(alpha.encode[0]);
-    Some(len)
+    output
 }
 
 #[cfg(feature = "check")]

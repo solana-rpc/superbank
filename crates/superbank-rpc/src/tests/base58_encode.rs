@@ -149,8 +149,15 @@ fn bs58_encode_targets_match_reference() {
                 reference_encode(&input, RIPPLE)
             );
 
-            // A fixed buffer keeps the bytes after the output; a short one fails with the same writes.
+            let mut fixed = "#".repeat(expected.len() + 3);
+            let written = bs58::encode(&input).onto(fixed.as_mut_str()).unwrap();
+            assert_eq!(written, expected.len());
+            assert_eq!(fixed, format!("{expected}###"));
+
+            // Short buffers keep the same partial writes as upstream.
             for size in [
+                0,
+                1,
                 expected.len() + 3,
                 expected.len(),
                 expected.len().saturating_sub(1),

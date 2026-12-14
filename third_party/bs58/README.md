@@ -6,13 +6,15 @@ The root `Cargo.toml` uses it through `[patch.crates-io]`, so every crate in the
 
 ## Change from upstream
 
-Only `src/encode.rs` differs. Upstream encodes one input byte at a time into single Base58 digits, so the cost grows with the square of the input length: a 3,900-byte instruction takes about 10 million steps. For inputs of 65 bytes or more, the plain encode path (no checksum) now reads four bytes at a time into limbs of five Base58 digits. This needs about 20 times fewer steps and gives the same output. Inputs of 64 bytes or less, such as keys and signatures, and the checksum encoders use the upstream code. Decoding is unchanged.
+Only `src/encode.rs` differs. For plain inputs of 65 bytes or more, `into_string()` and `into_vec()` read four bytes at a time into limbs of five Base58 digits. This takes about 20 times fewer steps than the upstream algorithm. The encoder allocates the output at its exact length.
+
+`onto()` uses the upstream algorithm so fixed buffers need no heap allocation and a short buffer can fail early. Keys and signatures of up to 64 bytes, checksum encoding and decoding also use the upstream code.
 
 `crates/superbank-rpc/src/tests/base58_encode.rs` compares the encoder with a copy of the upstream algorithm.
 
 ## Benchmark against upstream
 
-`base58_response_bench` builds complete getBlock and getTransaction responses from synthetic blocks. To compare with upstream `bs58`, run it once against the upstream source and save the results, then run it on this copy and compare. The compare run fails if any response or error differs.
+On Unix, `base58_response_bench` builds complete getBlock and getTransaction responses from synthetic blocks. To compare with upstream `bs58`, run it once against the upstream source and save the results, then run it on this copy and compare. The compare run fails if any response or error differs.
 
 ```sh
 curl -sSfL https://static.crates.io/crates/bs58/bs58-0.5.1.crate -o /tmp/bs58-0.5.1.crate
