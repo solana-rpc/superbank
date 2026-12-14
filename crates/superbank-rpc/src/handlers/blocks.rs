@@ -3896,9 +3896,10 @@ mod tests {
             Some((ORIGIN_REQUEST, true)),
             "the joined request waited to the end and read the result"
         );
-        assert_eq!(
-            metrics::hydration_abandoned_count("getBlock", STAGE_HYDRATING, ACTION_FINISHED),
-            finished + 1
+        // Other tests also abandon started builds, so the shared counter can move by more than one.
+        assert!(
+            metrics::hydration_abandoned_count("getBlock", STAGE_HYDRATING, ACTION_FINISHED)
+                > finished
         );
     }
 

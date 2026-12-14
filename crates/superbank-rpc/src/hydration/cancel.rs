@@ -251,7 +251,9 @@ where
     T: Send + 'static,
 {
     let (_request, request_dropped) = oneshot::channel::<()>();
-    let task = tokio::spawn(async move {
+    // The task keeps the request's metric labels, as the build records request-scoped metrics.
+    let labels = metrics::current_request_metric_labels();
+    let task = tokio::spawn(metrics::with_request_metric_labels(labels, async move {
         let stop_unless_started = async {
             // Nothing is sent: the channel closes when the request future is dropped.
             let _ = request_dropped.await;
@@ -265,7 +267,7 @@ where
             output = build => Some(output),
             () = stop_unless_started => None,
         }
-    });
+    }));
     match task.await {
         Ok(output) => output,
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
@@ -409,6 +411,18 @@ mod tests {
             metrics::hydration_abandoned_count(method, STAGE_HYDRATING, ACTION_FINISHED),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn the_build_keeps_the_request_metric_labels() {
+        let labels = metrics::RequestHeaderMetricLabels {
+            x_endpoint: Some("cancel-test-labels".to_string()),
+            ..metrics::RequestHeaderMetricLabels::disabled()
+        };
+        let build = async { metrics::current_request_metric_labels().x_endpoint };
+        let request = finish_once_started("cancelTestLabels", BuildStarted::default(), build);
+        let seen = metrics::with_request_metric_labels(labels, request).await;
+        assert_eq!(seen, Some(Some("cancel-test-labels".to_string())));
     }
 
     #[tokio::test]

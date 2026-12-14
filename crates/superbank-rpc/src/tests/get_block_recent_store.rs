@@ -250,6 +250,54 @@ async fn concurrent_requests_share_one_stored_result() {
     assert_eq!(stored.recent_block_responses.resident().0, 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_request_build_finishes_for_the_store_and_a_retry() {
+    use crate::block_response_cache::ORIGIN_ABANDONED;
+    use crate::hydration_admission::HydrationClass;
+
+    // 20,000 transactions keep the build running after its request is dropped.
+    let mut block = large_synthetic_block_record(20_000, false);
+    block.metadata.blockhash = [7; 32];
+    let state = state_with(head_with(&block, CommitmentLevel::Confirmed), 1 << 30);
+    let shape = shapes("maxSupportedTransactionVersion=0")[0];
+    let key = shape.key(SLOT, [7; 32]);
+    let config = config("confirmed", shape, false);
+
+    let owner = {
+        let state = state.clone();
+        let config = config.clone();
+        tokio::spawn(async move { body(&state, &config).await })
+    };
+    wait_until(|| state.hydration.in_use() > 0).await;
+    owner.abort();
+    assert!(owner.await.unwrap_err().is_cancelled());
+
+    let origin = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(origin) = state.recent_block_responses.origin(&key) {
+                return origin;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the started build finishes for the store");
+    assert_eq!(origin, (ORIGIN_ABANDONED, false));
+
+    // A retry reads the stored result, so it needs no hydration permit.
+    let _held: Vec<_> =
+        std::iter::from_fn(|| state.hydration.try_acquire(HydrationClass::Block)).collect();
+    assert_eq!(state.hydration.in_use(), state.hydration.limits().total);
+    let retry = tokio::time::timeout(Duration::from_secs(5), body(&state, &config))
+        .await
+        .expect("a stored result is served without a permit");
+    assert!(is_success(&retry));
+    assert_eq!(
+        state.recent_block_responses.origin(&key),
+        Some((ORIGIN_ABANDONED, true))
+    );
+}
+
 #[tokio::test]
 async fn store_task_evicts_discarded_blocks_and_clears_after_lag() {
     let block = block();
