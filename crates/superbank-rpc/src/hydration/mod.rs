@@ -4,6 +4,7 @@
  */
 
 mod block;
+pub(crate) mod cancel;
 mod errors;
 mod meta;
 mod transaction;

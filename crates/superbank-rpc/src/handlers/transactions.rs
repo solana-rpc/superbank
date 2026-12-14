@@ -34,6 +34,7 @@ use crate::handlers::{
         TransactionsForAddressResult, TransactionsForAddressSignaturesInfo, reject_unknown_fields,
     },
 };
+use crate::hydration::cancel::HydrationCancel;
 use crate::hydration::{TransactionHydrationError, hydrate_transaction_record};
 use crate::hydration_admission::HydrationClass;
 use crate::metrics;
@@ -478,9 +479,10 @@ pub(crate) async fn respond_with_hydrated_transaction(
         let permit = state
             .acquire_hydration_permit(route.method(), HydrationClass::Transaction)
             .await;
+        let (cancel, _cancel_on_drop) = HydrationCancel::new(route.method());
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            hydrate_transaction_record(record.as_ref(), encoding, max_version)
+            cancel.run(|| hydrate_transaction_record(record.as_ref(), encoding, max_version))
         })
         .await
     };
@@ -1654,9 +1656,11 @@ pub(crate) async fn handle_get_transactions_for_address(
                     .await;
 
                 let max_supported_transaction_version = options.max_supported_transaction_version;
+                let (cancel, _cancel_on_drop) = HydrationCancel::new(route.method());
 
                 let result = match tokio::task::spawn_blocking(move || {
                     let _permit = permit;
+                    let _current = cancel.enter();
                     let mut data = Vec::with_capacity(inputs.len());
                     let mut pagination_token = None;
 
@@ -2307,8 +2311,10 @@ pub(crate) async fn handle_get_transactions_for_address(
         .acquire_hydration_permit(route.method(), HydrationClass::Transaction)
         .await;
 
+    let (cancel, _cancel_on_drop) = HydrationCancel::new(route.method());
     let hydrated = match tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _current = cancel.enter();
 
         let mut data = Vec::with_capacity(inputs.len());
         let mut pagination_token = None;

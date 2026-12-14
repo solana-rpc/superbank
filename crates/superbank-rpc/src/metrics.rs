@@ -104,6 +104,13 @@ struct GetBlockQueueRejectLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct HydrationAbandonedLabels {
+    method: &'static str,
+    stage: &'static str,
+    action: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct BackendAdmissionLabels {
     operation: &'static str,
     outcome: &'static str,
@@ -801,6 +808,7 @@ pub struct Metrics {
     rpc_backend_admission: Family<BackendAdmissionLabels, Counter>,
     rpc_backend_admission_wait_seconds: Histogram,
     rpc_timeouts: Family<MethodLabels, Counter>,
+    hydration_abandoned: Family<HydrationAbandonedLabels, Counter>,
     rpc_batch_requests: Family<BatchLabels, Counter>,
     rpc_batch_items: Family<BatchLabels, Counter>,
     rpc_batch_size: Family<BatchLabels, Histogram>,
@@ -1033,6 +1041,7 @@ impl Metrics {
         let rpc_backend_admission = Family::default();
         let rpc_backend_admission_wait_seconds = serving_latency_histogram();
         let rpc_timeouts = Family::default();
+        let hydration_abandoned = Family::default();
         let rpc_batch_requests = Family::default();
         let rpc_batch_items = Family::default();
         let rpc_batch_size =
@@ -1296,6 +1305,11 @@ impl Metrics {
             "rpc_timeouts",
             "Total JSON-RPC requests that exceeded the server timeout",
             rpc_timeouts.clone(),
+        );
+        registry.register(
+            "hydration_abandoned",
+            "Hydrations whose request was dropped, by stage (waiting for a HYDRATION_CPU_CONCURRENCY permit, or hydrating) and action (stopped, or finished to fill a response cache)",
+            hydration_abandoned.clone(),
         );
         registry.register(
             "rpc_batch_requests",
@@ -2035,6 +2049,7 @@ impl Metrics {
             rpc_backend_admission,
             rpc_backend_admission_wait_seconds,
             rpc_timeouts,
+            hydration_abandoned,
             rpc_batch_requests,
             rpc_batch_items,
             rpc_batch_size,
@@ -2916,6 +2931,34 @@ pub(crate) fn inflation_reward_response_cache_state(entries: u64, bytes: u64, ma
 pub(crate) fn rpc_timeout(method: &str) {
     let metrics = metrics();
     metrics.rpc_timeout(method);
+}
+
+/// No request labels: the count is also taken on blocking threads, without request headers.
+pub(crate) fn hydration_abandoned(method: &'static str, stage: &'static str, action: &'static str) {
+    metrics()
+        .hydration_abandoned
+        .get_or_create(&HydrationAbandonedLabels {
+            method,
+            stage,
+            action,
+        })
+        .inc();
+}
+
+#[cfg(test)]
+pub(crate) fn hydration_abandoned_count(
+    method: &'static str,
+    stage: &'static str,
+    action: &'static str,
+) -> u64 {
+    metrics()
+        .hydration_abandoned
+        .get_or_create(&HydrationAbandonedLabels {
+            method,
+            stage,
+            action,
+        })
+        .get()
 }
 
 pub(crate) fn batch_observed(items: u64) {

@@ -16,6 +16,7 @@ use crate::clickhouse::{
     BlockMetadataRecord, StoredAccountsTransactionRecord, StoredBlockPayload,
     StoredTransactionRecord,
 };
+use crate::hydration::cancel::check_cancelled;
 use crate::hydration::errors::{BlockHydrationError, TransactionHydrationError};
 use crate::hydration::meta::{
     build_transaction_status_meta, build_transaction_status_meta_for_accounts, parse_reward_type,
@@ -109,6 +110,7 @@ fn hydrate_full_block_record<T: Borrow<StoredTransactionRecord>>(
     };
 
     let transactions = hydrate_full_transactions(records)?;
+    check_cancelled()?;
 
     confirmed_block(metadata, transactions, rewards)
         .encode_with_options(
@@ -135,6 +137,7 @@ fn hydrate_full_transactions<T: Borrow<StoredTransactionRecord>>(
 fn hydrate_full_transaction(
     tx_record: &StoredTransactionRecord,
 ) -> Result<TransactionWithStatusMeta, BlockHydrationError> {
+    check_cancelled()?;
     let meta = build_transaction_status_meta(tx_record)?;
     Ok(match meta {
         Some(meta) => {
@@ -154,6 +157,7 @@ fn hydrate_full_transaction(
 fn hydrate_accounts_transaction(
     tx_record: &StoredAccountsTransactionRecord,
 ) -> Result<TransactionWithStatusMeta, BlockHydrationError> {
+    check_cancelled()?;
     let meta = build_transaction_status_meta_for_accounts(tx_record)?;
     Ok(match meta {
         Some(meta) => {
@@ -345,6 +349,7 @@ pub(crate) fn hydrate_serialize_block_chunk(
         }
     };
 
+    check_cancelled().map_err(|error| hydrate_failure(error.into()))?;
     // Encode through the same library entry point as the sequential path so
     // per-transaction version checks and errors are identical.
     let encoded = ConfirmedBlock {
@@ -369,6 +374,7 @@ pub(crate) fn hydrate_serialize_block_chunk(
         stage: BlockChunkStage::Encode,
         error: BlockBuildError::Hydration(BlockHydrationError::from(error)),
     })?;
+    check_cancelled().map_err(|error| hydrate_failure(error.into()))?;
 
     let mut bytes = Vec::new();
     for (index, transaction) in encoded.transactions.unwrap_or_default().iter().enumerate() {
@@ -396,6 +402,7 @@ pub(crate) fn assemble_block_chunks(
     max_supported_transaction_version: Option<u8>,
     chunks: Vec<Result<Vec<u8>, BlockChunkFailure>>,
 ) -> Result<Vec<u8>, BlockBuildError> {
+    check_cancelled().map_err(|error| BlockBuildError::Hydration(error.into()))?;
     // Block rewards are built before any transaction on the sequential path.
     let rewards = if show_rewards {
         build_block_rewards(&metadata).map_err(BlockBuildError::Hydration)?
@@ -512,6 +519,7 @@ pub(crate) fn encode_accounts_block(
     for tx_record in transactions {
         encoded_transactions.push(hydrate_accounts_transaction(&tx_record)?);
     }
+    check_cancelled()?;
 
     confirmed_block(metadata, encoded_transactions, rewards)
         .encode_with_options(
