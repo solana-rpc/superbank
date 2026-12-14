@@ -5,6 +5,9 @@
 
 mod agave44_transaction;
 mod backend_admission;
+mod base58_encode;
+#[cfg(unix)]
+mod base58_response_bench;
 mod block_ranges;
 mod cache_refresh;
 #[cfg(feature = "grpc-head-cache")]
@@ -8320,6 +8323,8 @@ mod get_block_footer;
 mod get_block_head_proof;
 #[cfg(feature = "grpc-head-cache")]
 mod get_block_recent_store;
+#[cfg(feature = "grpc-head-cache")]
+mod get_block_slot_age;
 #[cfg(feature = "grpc-head-cache")]
 mod hydration_classes;
 #[cfg(feature = "disk-cache")]

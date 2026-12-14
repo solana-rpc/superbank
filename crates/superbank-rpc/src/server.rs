@@ -536,6 +536,7 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
         warn!("SIGNATURE_STATUS_HISTORY_CACHE_ENTRIES > 0 but {reason}");
     }
 
+    metrics::watch_hydration_permits(hydration.clone());
     let state = Arc::new(AppState {
         ag_genesis_cert,
         clickhouse,

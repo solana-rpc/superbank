@@ -119,7 +119,6 @@ impl HydrationAdmission {
     }
 
     /// Permits held now across all classes.
-    #[cfg(test)]
     pub(crate) fn in_use(&self) -> usize {
         self.inner.lock().in_use.iter().sum()
     }

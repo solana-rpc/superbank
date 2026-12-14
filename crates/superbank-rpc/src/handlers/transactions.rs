@@ -883,7 +883,7 @@ fn slot_age_tip(state: &AppState) -> Result<u64, &'static str> {
 
 /// Picks the finalized tip for [`slot_age_tip`]: the head cache's when it has one, otherwise
 /// the latest-slot cache's while it is set and fresh. The error is the skip reason.
-fn pick_slot_age_tip(
+pub(super) fn pick_slot_age_tip(
     head_tip: u64,
     cached_tip: u64,
     cached_updated_ms: u64,
