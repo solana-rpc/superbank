@@ -17,13 +17,13 @@ Only `src/encode.rs` differs. For plain inputs of 65 bytes or more, `into_string
 On Unix, `base58_response_bench` builds complete getBlock and getTransaction responses from synthetic blocks. To compare with upstream `bs58`, run it once against the upstream source and save the results, then run it on this copy and compare. The compare run fails if any response or error differs.
 
 ```sh
-curl -sSfL https://static.crates.io/crates/bs58/bs58-0.5.1.crate -o /tmp/bs58-0.5.1.crate
-echo "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4  /tmp/bs58-0.5.1.crate" | sha256sum -c
-tar -xzf /tmp/bs58-0.5.1.crate -C /tmp
+curl -sSfL https://static.crates.io/crates/bs58/bs58-0.5.1.crate -o /tmp/bs58-0.5.1.crate &&
+echo "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4  /tmp/bs58-0.5.1.crate" | sha256sum -c &&
+tar -xzf /tmp/bs58-0.5.1.crate -C /tmp &&
 BASE58_BENCH_SAVE=/tmp/upstream.tsv cargo test --release --locked -p superbank-rpc \
-  --config 'patch.crates-io.bs58.path="/tmp/bs58-0.5.1"' base58_response_bench -- --ignored --nocapture
+  --config 'patch.crates-io.bs58.path="/tmp/bs58-0.5.1"' base58_response_bench -- --ignored --nocapture &&
 BASE58_BENCH_COMPARE=/tmp/upstream.tsv cargo test --release --locked -p superbank-rpc \
   base58_response_bench -- --ignored --nocapture
 ```
 
-A `[patch]` entry in `--config` takes precedence over the one in `Cargo.toml`. The upstream run takes several minutes.
+The `&&` chain stops at the first failure, so a checksum mismatch unpacks and builds nothing. A `[patch]` entry in `--config` takes precedence over the one in `Cargo.toml`. The upstream run takes several minutes.
