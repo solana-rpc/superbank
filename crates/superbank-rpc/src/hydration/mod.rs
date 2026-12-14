@@ -8,6 +8,7 @@ pub(crate) mod cancel;
 mod errors;
 mod meta;
 mod transaction;
+pub(crate) mod waiters;
 
 pub(crate) use block::{
     BlockBuildError, SplitBlockPayload, assemble_block_chunks, block_hydration_chunk_count,

@@ -8,6 +8,7 @@ use std::future::Future;
 #[cfg(feature = "grpc-head-cache")]
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use axum::http::{StatusCode, header};
@@ -108,6 +109,27 @@ struct HydrationAbandonedLabels {
     method: &'static str,
     stage: &'static str,
     action: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct HydrationAbandonedCpuLabels {
+    method: &'static str,
+    encoding: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct EvictedEntryLabels {
+    origin: &'static str,
+    read: &'static str,
+}
+
+impl EvictedEntryLabels {
+    fn new(origin: &'static str, read: bool) -> Self {
+        Self {
+            origin,
+            read: if read { "true" } else { "false" },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -809,6 +831,7 @@ pub struct Metrics {
     rpc_backend_admission_wait_seconds: Histogram,
     rpc_timeouts: Family<MethodLabels, Counter>,
     hydration_abandoned: Family<HydrationAbandonedLabels, Counter>,
+    hydration_abandoned_cpu_seconds: Family<HydrationAbandonedCpuLabels, Counter<f64, AtomicU64>>,
     rpc_batch_requests: Family<BatchLabels, Counter>,
     rpc_batch_items: Family<BatchLabels, Counter>,
     rpc_batch_size: Family<BatchLabels, Histogram>,
@@ -837,6 +860,7 @@ pub struct Metrics {
     get_block_queue_rejections: Family<GetBlockQueueRejectLabels, Counter>,
     get_block_queue_pending: Gauge,
     get_block_queue_pending_bytes: Gauge,
+    get_block_response_cache_evicted_entries: Family<EvictedEntryLabels, Counter>,
     get_transaction_primary_cache_access: Family<OperationOutcomeLabels, Counter>,
     get_transaction_primary_cache_entries: Gauge,
     get_transaction_primary_cache_weighted_bytes: Gauge,
@@ -911,6 +935,8 @@ pub struct Metrics {
     get_block_prebuild_queue_drops: Family<RecentStoreEvictionLabels, Counter>,
     #[cfg(feature = "grpc-head-cache")]
     get_block_prebuild_event_age_seconds: Family<PrebuildEventAgeLabels, Histogram>,
+    #[cfg(feature = "grpc-head-cache")]
+    get_block_recent_store_evicted_entries: Family<EvictedEntryLabels, Counter>,
     #[cfg(feature = "grpc-head-cache")]
     get_block_recent_store_entries: Gauge,
     #[cfg(feature = "grpc-head-cache")]
@@ -1042,6 +1068,7 @@ impl Metrics {
         let rpc_backend_admission_wait_seconds = serving_latency_histogram();
         let rpc_timeouts = Family::default();
         let hydration_abandoned = Family::default();
+        let hydration_abandoned_cpu_seconds = Family::default();
         let rpc_batch_requests = Family::default();
         let rpc_batch_items = Family::default();
         let rpc_batch_size =
@@ -1078,6 +1105,7 @@ impl Metrics {
         let get_block_queue_rejections = Family::default();
         let get_block_queue_pending = Gauge::default();
         let get_block_queue_pending_bytes = Gauge::default();
+        let get_block_response_cache_evicted_entries = Family::default();
         let get_transaction_primary_cache_access = Family::default();
         let get_transaction_primary_cache_entries = Gauge::default();
         let get_transaction_primary_cache_weighted_bytes = Gauge::default();
@@ -1156,6 +1184,8 @@ impl Metrics {
         #[cfg(feature = "grpc-head-cache")]
         let get_block_prebuild_event_age_seconds =
             Family::new_with_constructor(latency_histogram as fn() -> Histogram);
+        #[cfg(feature = "grpc-head-cache")]
+        let get_block_recent_store_evicted_entries = Family::default();
         #[cfg(feature = "grpc-head-cache")]
         let get_block_recent_store_entries = Gauge::default();
         #[cfg(feature = "grpc-head-cache")]
@@ -1312,6 +1342,11 @@ impl Metrics {
             hydration_abandoned.clone(),
         );
         registry.register(
+            "hydration_abandoned_cpu_seconds",
+            "Thread CPU seconds that cached getBlock builds spent while no request waited for them",
+            hydration_abandoned_cpu_seconds.clone(),
+        );
+        registry.register(
             "rpc_batch_requests",
             "Total JSON-RPC batch request envelopes handled by superbank-rpc",
             rpc_batch_requests.clone(),
@@ -1446,6 +1481,11 @@ impl Metrics {
             "get_block_queue_pending_bytes",
             "Approximate payload bytes that pending getBlock builds hold",
             get_block_queue_pending_bytes.clone(),
+        );
+        registry.register(
+            "get_block_response_cache_evicted_entries",
+            "getBlock response cache entries evicted, by origin (request or abandoned build) and whether another request read them",
+            get_block_response_cache_evicted_entries.clone(),
         );
         registry.register(
             "get_transaction_primary_cache_access",
@@ -1684,6 +1724,11 @@ impl Metrics {
                 "get_block_prebuild_event_age_seconds",
                 "Age of the confirmed head event when the store task receives it and when its prebuild gets a permit",
                 get_block_prebuild_event_age_seconds.clone(),
+            );
+            registry.register(
+                "get_block_recent_store_evicted_entries",
+                "Recent getBlock store entries removed, by origin (request, abandoned build or prebuild) and whether another request read them",
+                get_block_recent_store_evicted_entries.clone(),
             );
             registry.register(
                 "get_block_recent_store_entries",
@@ -2050,6 +2095,7 @@ impl Metrics {
             rpc_backend_admission_wait_seconds,
             rpc_timeouts,
             hydration_abandoned,
+            hydration_abandoned_cpu_seconds,
             rpc_batch_requests,
             rpc_batch_items,
             rpc_batch_size,
@@ -2078,6 +2124,7 @@ impl Metrics {
             get_block_queue_rejections,
             get_block_queue_pending,
             get_block_queue_pending_bytes,
+            get_block_response_cache_evicted_entries,
             get_transaction_primary_cache_access,
             get_transaction_primary_cache_entries,
             get_transaction_primary_cache_weighted_bytes,
@@ -2148,6 +2195,8 @@ impl Metrics {
             get_block_prebuild_queue_drops,
             #[cfg(feature = "grpc-head-cache")]
             get_block_prebuild_event_age_seconds,
+            #[cfg(feature = "grpc-head-cache")]
+            get_block_recent_store_evicted_entries,
             #[cfg(feature = "grpc-head-cache")]
             get_block_recent_store_entries,
             #[cfg(feature = "grpc-head-cache")]
@@ -2945,6 +2994,38 @@ pub(crate) fn hydration_abandoned(method: &'static str, stage: &'static str, act
         .inc();
 }
 
+/// No request labels: blocking threads record it, without request headers.
+pub(crate) fn hydration_abandoned_cpu(method: &'static str, encoding: &'static str, seconds: f64) {
+    metrics()
+        .hydration_abandoned_cpu_seconds
+        .get_or_create(&HydrationAbandonedCpuLabels { method, encoding })
+        .inc_by(seconds);
+}
+
+#[cfg(test)]
+pub(crate) fn hydration_abandoned_cpu_seconds(method: &'static str, encoding: &'static str) -> f64 {
+    metrics()
+        .hydration_abandoned_cpu_seconds
+        .get_or_create(&HydrationAbandonedCpuLabels { method, encoding })
+        .get()
+}
+
+/// `origin` is `request` or `abandoned`; `read` says whether another request got the entry.
+pub(crate) fn get_block_response_cache_evicted_entry(origin: &'static str, read: bool) {
+    metrics()
+        .get_block_response_cache_evicted_entries
+        .get_or_create(&EvictedEntryLabels::new(origin, read))
+        .inc();
+}
+
+#[cfg(test)]
+pub(crate) fn get_block_response_cache_evicted_entries(origin: &'static str, read: bool) -> u64 {
+    metrics()
+        .get_block_response_cache_evicted_entries
+        .get_or_create(&EvictedEntryLabels::new(origin, read))
+        .get()
+}
+
 #[cfg(test)]
 pub(crate) fn hydration_abandoned_count(
     method: &'static str,
@@ -3458,6 +3539,23 @@ pub(crate) fn get_block_recent_store_evictions(reason: &'static str, count: u64)
         .get_block_recent_store_evictions
         .get_or_create(&RecentStoreEvictionLabels { reason })
         .inc_by(count);
+}
+
+/// `origin` is `request`, `abandoned` or `prebuild`; `read` says whether another request got it.
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn get_block_recent_store_evicted_entry(origin: &'static str, read: bool) {
+    metrics()
+        .get_block_recent_store_evicted_entries
+        .get_or_create(&EvictedEntryLabels::new(origin, read))
+        .inc();
+}
+
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn get_block_recent_store_evicted_entries(origin: &'static str, read: bool) -> u64 {
+    metrics()
+        .get_block_recent_store_evicted_entries
+        .get_or_create(&EvictedEntryLabels::new(origin, read))
+        .get()
 }
 
 #[cfg(feature = "grpc-head-cache")]

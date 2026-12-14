@@ -43,8 +43,10 @@ use crate::handlers::{
 #[cfg(feature = "grpc-head-cache")]
 use crate::head_cache::HeadCache;
 use crate::hydration::cancel::{
-    BuildStarted, HydrationCancel, PermitWaitCancel, check_cancelled, finish_once_started,
+    BuildStarted, HydrationCancel, PermitWaitCancel, UnwaitedCpu, check_cancelled,
+    finish_once_started,
 };
+use crate::hydration::waiters::LiveWaiters;
 use crate::hydration::{
     BlockBuildError, BlockHydrationError, SplitBlockPayload, assemble_block_chunks,
     block_hydration_chunk_count, hydrate_block_payload, hydrate_serialize_block_chunk,
@@ -54,7 +56,7 @@ use crate::hydration_admission::{HydrationAdmission, HydrationClass, HydrationPe
 use crate::metrics;
 #[cfg(feature = "grpc-head-cache")]
 use crate::recent_block_responses::{
-    PrebuildShape, RecentAccess, RecentBlockKey, RecentBuildError,
+    Caller, PrebuildShape, RecentAccess, RecentBlockKey, RecentBuildError,
 };
 use crate::rpc::{
     json_rpc_error_response, json_rpc_internal_error_response, json_rpc_node_unhealthy_response,
@@ -97,16 +99,21 @@ impl GetBlockFetchPlan {
         Self { footer, ..self }
     }
 
+    /// `other` is the legacy `binary` encoding.
+    fn encoding_label(self) -> &'static str {
+        match self.encoding {
+            UiTransactionEncoding::Json => "json",
+            UiTransactionEncoding::JsonParsed => "jsonParsed",
+            UiTransactionEncoding::Base58 => "base58",
+            UiTransactionEncoding::Base64 => "base64",
+            UiTransactionEncoding::Binary => "other",
+        }
+    }
+
     /// Shape metric labels; `commitment` is confirmed or finalized once processed is rejected.
     fn shape(self, commitment: CommitmentLevel) -> metrics::GetBlockRequestShape {
         metrics::GetBlockRequestShape {
-            encoding: match self.encoding {
-                UiTransactionEncoding::Json => "json",
-                UiTransactionEncoding::JsonParsed => "jsonParsed",
-                UiTransactionEncoding::Base58 => "base58",
-                UiTransactionEncoding::Base64 => "base64",
-                UiTransactionEncoding::Binary => "other",
-            },
+            encoding: self.encoding_label(),
             details: match self.transaction_details {
                 TransactionDetails::Full => "full",
                 TransactionDetails::Signatures => "signatures",
@@ -1303,6 +1310,8 @@ struct BlockHydrationPermits {
     queued: Option<PendingGetBlock>,
     /// Set once the first permit is held.
     started: BuildStarted,
+    /// The requests that wait for a cached build, to count its CPU time once none is left.
+    waiters: Option<Arc<LiveWaiters>>,
 }
 
 impl BlockHydrationPermits {
@@ -1313,6 +1322,7 @@ impl BlockHydrationPermits {
             lead: None,
             queued: None,
             started: BuildStarted::default(),
+            waiters: None,
         }
     }
 
@@ -1367,6 +1377,11 @@ impl BlockHydrationPermits {
         self.started = started;
         self
     }
+
+    fn waited_by(mut self, waiters: Option<Arc<LiveWaiters>>) -> Self {
+        self.waiters = waiters;
+        self
+    }
 }
 
 /// Hydrates and serializes on the blocking pool, one contiguous chunk per permit for large
@@ -1378,8 +1393,12 @@ async fn build_block_result_blocking(
 ) -> Result<Bytes, BlockResultBuildError> {
     let mut permits = vec![pool.lead().await?];
     pool.started.set();
+    let unwaited = pool.waiters.take().map(|waiters| UnwaitedCpu {
+        waiters,
+        encoding: fetch_plan.encoding_label(),
+    });
     // Held until the blocking work returns: dropping this future stops that work.
-    let (cancel, _cancel_on_drop) = HydrationCancel::new("getBlock");
+    let (cancel, _cancel_on_drop) = HydrationCancel::counting("getBlock", unwaited);
 
     let wanted = match fetch_plan.transaction_details {
         TransactionDetails::Full | TransactionDetails::Accounts => block_hydration_chunk_count(
@@ -1563,14 +1582,20 @@ async fn respond_with_hydrated_block(
     let pool = BlockHydrationPermits::shared(state, class)
         .queued(queued)
         .signalling(started.clone());
-    let build_result = build_block_result(pool, payload, fetch_plan);
 
     let cache_key_for_errors = cache_key.clone();
     let built = match cache_key {
         Some(key) => {
             let cache = state.block_response_cache.clone();
-            let insert = async move { cache.get_or_try_insert_with(key, build_result).await };
-            let inserted = if state.block_response_cache.enabled() {
+            let waiter = cache.wait(&key);
+            let insert = async move {
+                cache
+                    .get_or_try_insert_with(key, |waiters| {
+                        build_block_result(pool.waited_by(waiters), payload, fetch_plan)
+                    })
+                    .await
+            };
+            let inserted = if waiter.is_some() {
                 // The cache keeps the result for requests that join this build and for retries.
                 finish_once_started("getBlock", started, insert)
                     .await
@@ -1578,6 +1603,7 @@ async fn respond_with_hydrated_block(
             } else {
                 insert.await
             };
+            drop(waiter);
             inserted.map(|(bytes, evaluated)| {
                 if !evaluated {
                     route.source_response_cache();
@@ -1585,7 +1611,9 @@ async fn respond_with_hydrated_block(
                 bytes
             })
         }
-        None => build_result.await.map_err(Arc::new),
+        None => build_block_result(pool, payload, fetch_plan)
+            .await
+            .map_err(Arc::new),
     };
 
     match built {
@@ -1717,7 +1745,7 @@ async fn respond_from_recent_store(
         let head = head.clone();
         let key = key.clone();
         let started = started.clone();
-        async move {
+        move |waiters| async move {
             let payload = recent_head_payload(&head, &key, commitment, body_plan)?;
             let mut queued = None;
             enter_get_block_queue(&state, body_plan, &mut queued)?;
@@ -1726,7 +1754,8 @@ async fn respond_from_recent_store(
             }
             let pool = BlockHydrationPermits::shared(&state, HydrationClass::Block)
                 .queued(queued)
-                .signalling(started);
+                .signalling(started)
+                .waited_by(waiters);
             build_block_result(pool, payload, body_plan)
                 .await
                 .map_err(RecentBuildError::from)
@@ -1734,12 +1763,14 @@ async fn respond_from_recent_store(
     };
     route.get_block_recent_store(true);
     let store = state.recent_block_responses.clone();
+    let waiter = store.wait(&key);
     // The store keeps the result for requests that merge into this build and for retries.
     let built = finish_once_started("getBlock", started, async move {
-        store.get_or_build(key, build).await
+        store.get_or_build(key, Caller::Request, build).await
     })
     .await
     .unwrap_or_else(|| Err(Arc::new(RecentBuildError::Unavailable)));
+    drop(waiter);
     let built = match built {
         Ok((body, access)) => {
             metrics::get_block_recent_store_request(access.label());
@@ -1814,11 +1845,12 @@ pub(crate) async fn prebuild_recent_block(
         lead: Some(BlockPermit::Prebuild { _permit: lead }),
         queued: None,
         started: BuildStarted::default(),
+        waiters: None,
     };
     let build = {
         let head = head.clone();
         let key = key.clone();
-        async move {
+        move |_| async move {
             let payload = recent_head_payload(&head, &key, CommitmentLevel::Confirmed, fetch_plan)?;
             build_block_result(pool, payload, fetch_plan)
                 .await
@@ -1827,7 +1859,7 @@ pub(crate) async fn prebuild_recent_block(
     };
     state
         .recent_block_responses
-        .get_or_build(key, build)
+        .get_or_build(key, Caller::Prebuild, build)
         .await
         .map(|(_, access)| access)
 }
@@ -3791,7 +3823,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropped_cached_get_block_finishes_for_the_cache_and_a_joined_request() {
         use super::*;
-        use crate::block_response_cache::BlockResponseCache;
+        use crate::block_response_cache::{BlockResponseCache, ORIGIN_REQUEST};
         use crate::handlers::ROUTE_SOURCE_RESPONSE_CACHE;
         use crate::hydration::cancel::{ACTION_FINISHED, STAGE_HYDRATING};
         use crate::hydration_admission::HydrationLimits;
@@ -3859,11 +3891,87 @@ mod tests {
             .unwrap();
         assert_eq!(status, StatusCode::OK);
         assert_eq!(source, ROUTE_SOURCE_RESPONSE_CACHE, "no second build");
-        assert!(state.block_response_cache.get(&key).await.is_some());
+        assert_eq!(
+            state.block_response_cache.origin(&key).await,
+            Some((ORIGIN_REQUEST, true)),
+            "the joined request waited to the end and read the result"
+        );
         assert_eq!(
             metrics::hydration_abandoned_count("getBlock", STAGE_HYDRATING, ACTION_FINISHED),
             finished + 1
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cached_get_block_counts_its_cpu_once_no_request_waits() {
+        use super::*;
+        use crate::block_response_cache::{BlockResponseCache, ORIGIN_ABANDONED};
+        use crate::hydration_admission::HydrationLimits;
+        use std::time::Duration;
+
+        let mut state = crate::tests::test_state();
+        {
+            let state = Arc::get_mut(&mut state).unwrap();
+            state.hydration = HydrationAdmission::new(HydrationLimits::shared(4));
+            state.get_block_hydration_parallelism = 1;
+            state.block_response_cache = BlockResponseCache::new(1024 * 1024 * 1024);
+        }
+        let plan = GetBlockFetchPlan::new(&RpcBlockConfig {
+            encoding: Some(UiTransactionEncoding::JsonParsed),
+            transaction_details: Some(TransactionDetails::Full),
+            max_supported_transaction_version: Some(1),
+            ..Default::default()
+        });
+        let payload = crate::clickhouse::StoredBlockPayload::Full(
+            crate::tests::large_synthetic_block_record(20_000, true),
+        );
+        let slot = payload.metadata().slot;
+        let key = plan.cache_key(slot, CommitmentLevel::Finalized);
+        let cpu = || metrics::hydration_abandoned_cpu_seconds("getBlock", "jsonParsed");
+        let before = cpu();
+
+        let owner = {
+            let state = state.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                let mut route = RouteMetric::for_state("getBlock", &state);
+                let options = BlockResponseOptions {
+                    cache_key: Some(key),
+                    timings: None,
+                    class: HydrationClass::HistoricalBlock,
+                    queued: None,
+                };
+                respond_with_hydrated_block(
+                    &state,
+                    json!("owner"),
+                    &mut route,
+                    slot,
+                    payload,
+                    plan,
+                    options,
+                )
+                .await
+            })
+        };
+        while state.hydration.in_use() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        owner.abort();
+        assert!(owner.await.unwrap_err().is_cancelled());
+
+        let origin = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let Some(origin) = state.block_response_cache.origin(&key).await {
+                    return origin;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the started build finishes for the cache");
+        assert_eq!(origin, (ORIGIN_ABANDONED, false));
+        let counted = cpu() - before;
+        assert!(counted > 0.05, "the build ran on alone: {counted} s");
     }
 
     #[tokio::test]

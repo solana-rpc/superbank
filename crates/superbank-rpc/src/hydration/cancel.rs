@@ -7,15 +7,17 @@
 //! timeout. A permit wait always stops. A started build stops through a [`HydrationCancel`]
 //! token, unless [`finish_once_started`] runs it to fill a response cache.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use tokio::sync::oneshot;
 
 use crate::hydration::errors::TransactionHydrationError;
+use crate::hydration::waiters::LiveWaiters;
 use crate::metrics;
 
 pub(crate) const STAGE_WAITING: &str = "waiting";
@@ -34,17 +36,34 @@ struct Inner {
     method: &'static str,
     cancelled: AtomicBool,
     counted: AtomicBool,
+    unwaited: Option<UnwaitedCpu>,
+}
+
+/// Counts the thread CPU time of a build while no request waits for it, by `encoding`.
+#[derive(Clone, Debug)]
+pub(crate) struct UnwaitedCpu {
+    pub(crate) waiters: Arc<LiveWaiters>,
+    pub(crate) encoding: &'static str,
 }
 
 impl HydrationCancel {
     /// A token for one request's blocking hydration, and the guard that cancels it on drop.
     /// The request future keeps the guard until the blocking work returns.
     pub(crate) fn new(method: &'static str) -> (Self, CancelOnDrop) {
+        Self::counting(method, None)
+    }
+
+    /// [`HydrationCancel::new`] that also counts the CPU time spent while no request waits.
+    pub(crate) fn counting(
+        method: &'static str,
+        unwaited: Option<UnwaitedCpu>,
+    ) -> (Self, CancelOnDrop) {
         let token = Self {
             inner: Arc::new(Inner {
                 method,
                 cancelled: AtomicBool::new(false),
                 counted: AtomicBool::new(false),
+                unwaited,
             }),
         };
         (token.clone(), CancelOnDrop(token))
@@ -53,8 +72,12 @@ impl HydrationCancel {
     /// Makes this token the current thread's token, which [`cancelled`] reads, until the
     /// guard drops. The previous token then comes back, also on a panic.
     pub(crate) fn enter(&self) -> CurrentToken {
+        let previous = CURRENT.with(|current| current.replace(Some(self.clone())));
+        let previous_since = UNWAITED_SINCE.replace(None);
+        self.track_waiters();
         CurrentToken {
-            previous: CURRENT.with(|current| current.replace(Some(self.clone()))),
+            previous,
+            previous_since,
             _not_send: PhantomData,
         }
     }
@@ -63,6 +86,29 @@ impl HydrationCancel {
     pub(crate) fn run<T>(&self, f: impl FnOnce() -> T) -> T {
         let _current = self.enter();
         f()
+    }
+
+    /// Starts the CPU count when the last request has left, and ends it when one joins again.
+    fn track_waiters(&self) {
+        let Some(unwaited) = self.inner.unwaited.as_ref() else {
+            return;
+        };
+        let waited = unwaited.waiters.any();
+        match UNWAITED_SINCE.get() {
+            None if !waited => UNWAITED_SINCE.set(thread_cpu_time()),
+            Some(since) if waited => {
+                UNWAITED_SINCE.set(None);
+                self.record_unwaited(since);
+            }
+            _ => {}
+        }
+    }
+
+    fn record_unwaited(&self, since: Duration) {
+        if let (Some(unwaited), Some(now)) = (self.inner.unwaited.as_ref(), thread_cpu_time()) {
+            let seconds = now.saturating_sub(since).as_secs_f64();
+            metrics::hydration_abandoned_cpu(self.inner.method, unwaited.encoding, seconds);
+        }
     }
 
     fn stop(&self) -> bool {
@@ -80,13 +126,16 @@ impl HydrationCancel {
 /// Restores the previous current token on drop. It stays on the thread that entered.
 pub(crate) struct CurrentToken {
     previous: Option<HydrationCancel>,
+    previous_since: Option<Duration>,
     _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for CurrentToken {
     fn drop(&mut self) {
-        let previous = self.previous.take();
-        CURRENT.with(|current| *current.borrow_mut() = previous);
+        let token = CURRENT.with(|current| current.replace(self.previous.take()));
+        if let (Some(token), Some(since)) = (token, UNWAITED_SINCE.replace(self.previous_since)) {
+            token.record_unwaited(since);
+        }
     }
 }
 
@@ -102,12 +151,41 @@ impl Drop for CancelOnDrop {
 
 thread_local! {
     static CURRENT: RefCell<Option<HydrationCancel>> = const { RefCell::new(None) };
+    /// Thread CPU time when no request was left to wait for the current token's build.
+    static UNWAITED_SINCE: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// CPU time of the calling thread, or `None` where the platform has no thread clock.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn thread_cpu_time() -> Option<Duration> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) } != 0 {
+        return None;
+    }
+    Some(Duration::new(
+        u64::try_from(now.tv_sec).ok()?,
+        u32::try_from(now.tv_nsec).ok()?,
+    ))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn thread_cpu_time() -> Option<Duration> {
+    None
 }
 
 /// Whether the request of the hydration that runs on this thread was dropped. Always false
 /// outside [`HydrationCancel::enter`], for example on an async worker.
 pub(crate) fn cancelled() -> bool {
-    CURRENT.with(|current| current.borrow().as_ref().is_some_and(HydrationCancel::stop))
+    CURRENT.with(|current| {
+        current.borrow().as_ref().is_some_and(|token| {
+            token.track_waiters();
+            token.stop()
+        })
+    })
 }
 
 /// [`cancelled`] as an error, for the checks between hydration steps.
@@ -247,6 +325,55 @@ mod tests {
             before + 1
         );
     }
+
+    /// Burns `cpu` of thread CPU time and checks the token as hydration does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn burn(cpu: Duration) {
+        let start = thread_cpu_time().unwrap();
+        while thread_cpu_time().unwrap().saturating_sub(start) < cpu {
+            std::hint::black_box(cancelled());
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn cpu_counts_only_while_no_request_waits() {
+        use crate::hydration::waiters::BuildWaiters;
+
+        let method = "cancelTestUnwaitedCpu";
+        let counted = || metrics::hydration_abandoned_cpu_seconds(method, "json");
+        let registry = Arc::new(BuildWaiters::<u8>::default());
+        let request = registry.wait(&1);
+        let build = registry.build(&1);
+        let unwaited = UnwaitedCpu {
+            waiters: build.live(),
+            encoding: "json",
+        };
+        let (token, _guard) = HydrationCancel::counting(method, Some(unwaited));
+
+        token.run(|| burn(Duration::from_millis(20)));
+        assert_eq!(counted(), 0.0, "a request waits");
+
+        drop(request);
+        token.run(|| burn(Duration::from_millis(20)));
+        let alone = counted();
+        assert!(alone >= 0.02, "the whole run counts: {alone}");
+
+        // A retry joins the build, so the count stops at the next check.
+        token.run(|| {
+            burn(Duration::from_millis(10));
+            let retry = registry.wait(&1);
+            burn(Duration::from_millis(30));
+            drop(retry);
+        });
+        let joined = counted() - alone;
+        assert!(
+            (0.01..0.03).contains(&joined),
+            "only the part before the retry: {joined}"
+        );
+        assert!(!cancelled(), "run restores the previous token");
+    }
+
     /// Sets `dropped` when the build future is dropped before it returns.
     struct DropFlag(Arc<AtomicBool>);
 
