@@ -349,6 +349,8 @@ impl RecentBlockResponses {
                     .sum();
                 ("evicted", evicted)
             }
+            // Only this slot left the head; older held slots may come back.
+            HeadBankEventKind::Reset => ("evicted", blocks.remove_where(event.slot, |_, _| true)),
         };
         if evicted > 0 {
             metrics::get_block_recent_store_evictions(reason, evicted);
@@ -723,13 +725,27 @@ mod tests {
 
     #[tokio::test]
     async fn bank_events_evict_what_left_the_head() {
-        use HeadBankEventKind::{Confirmed, Discarded, Evicted, Finalized};
+        use HeadBankEventKind::{Confirmed, Discarded, Evicted, Finalized, Reset};
         let store = RecentBlockResponses::new(1024);
-        for (slot, hash) in [(10, 1), (10, 2), (11, 1), (12, 1), (13, 1)] {
+        for (slot, hash) in [
+            (10, 1),
+            (10, 2),
+            (11, 1),
+            (12, 1),
+            (13, 1),
+            (14, 1),
+            (14, 2),
+        ] {
             fill(&store, key(slot, hash), b"block").await;
         }
         store.apply_event(event(10, 1, Confirmed));
         store.apply_event(event(10, 1, Finalized));
+        assert_eq!(store.resident().0, 7);
+
+        // A reset drops every entry of its slot and keeps the older slots.
+        store.apply_event(event(14, 1, Reset));
+        assert!(!store.contains(&key(14, 1)) && !store.contains(&key(14, 2)));
+        assert!(store.contains(&key(13, 1)));
         assert_eq!(store.resident().0, 5);
 
         store.apply_event(event(10, 1, Discarded));

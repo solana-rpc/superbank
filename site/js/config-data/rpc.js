@@ -663,6 +663,18 @@ export default {
           text: 'Requests that may wait for a commitment at once. A request past the cap does not wait. `0` turns the wait off.',
           relations: [{ type: 'see', to: 'HEAD_CACHE_COMMITMENT_WAIT_MS' }],
         }),
+        opt('HEAD_CACHE_RESUME', {
+          type: 'bool',
+          default: 'false',
+          text: 'Keep verified finalized slots across a reconnect. The next subscription replays from the newest finalized slot with `from_slot`. Reads see the older slots again only after the new stream finalizes that slot with the same blockhash and parent. A conflict, a gap or a replay error rebuilds the head clean. The producer must keep stored slots for replay.',
+          relations: [{ type: 'see', to: 'HEAD_CACHE_RESUME_MAX_REPLAY_SLOTS' }],
+        }),
+        opt('HEAD_CACHE_RESUME_MAX_REPLAY_SLOTS', {
+          type: 'u64',
+          default: '256',
+          text: 'Longest replay, in slots, that a resume asks for. When the producer is further past the newest kept slot, or its finalized tip passes that bound before the proof, the head rebuilds clean.',
+          relations: [{ type: 'requires', to: 'HEAD_CACHE_RESUME' }],
+        }),
         opt('GRPC_MAX_DECODING_BYTES', { type: 'usize (bytes)', default: '67108864', text: 'Largest gRPC message decoded from the stream.' }),
         opt('GET_BLOCKS_CLAMP_TO_HEAD_TIP', {
           type: 'bool',

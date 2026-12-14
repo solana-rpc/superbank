@@ -168,6 +168,9 @@ pub(crate) enum HeadBankEventKind {
     Discarded,
     /// The slot left the head through retention or a subscription reset.
     Evicted,
+    /// Only this slot left the head: a subscription ended, and older finalized slots wait
+    /// for the next subscription to verify them.
+    Reset,
 }
 
 impl HeadBankEventKind {
@@ -177,8 +180,23 @@ impl HeadBankEventKind {
             Self::Finalized => "finalized",
             Self::Discarded => "discarded",
             Self::Evicted => "evicted",
+            Self::Reset => "reset",
         }
     }
+}
+
+/// `outcome` labels of a reconnect.
+pub(crate) mod resume {
+    /// The new subscription proved the anchor, so the held slots are readable again.
+    pub(crate) const RESUMED: &str = "resumed";
+    /// No held slots, a replay longer than the bound, or no proof within the bound.
+    pub(crate) const GAP: &str = "gap";
+    /// The new subscription finalized another block at or over the anchor.
+    pub(crate) const CONFLICT: &str = "conflict";
+    /// The slot query failed, or the stream ended before it proved the anchor.
+    pub(crate) const REPLAY_ERROR: &str = "replay_error";
+    /// `HEAD_CACHE_RESUME` is off.
+    pub(crate) const DISABLED: &str = "disabled";
 }
 
 /// Head block lifecycle change, sent after the bank write lock is released.
@@ -262,6 +280,9 @@ pub(crate) struct HeadCache {
     /// `HEAD_CACHE_COMMITMENT_WAIT_MAX_WAITERS` permits, one held per waiting request.
     commitment_waiters: Semaphore,
 
+    /// `HEAD_CACHE_RESUME_MAX_REPLAY_SLOTS` when `HEAD_CACHE_RESUME` is on.
+    resume_max_replay: Option<u64>,
+
     #[cfg(test)]
     pauses: Pauses,
     #[cfg(test)]
@@ -294,6 +315,7 @@ impl HeadCache {
             commit_notify: Notify::new(),
             commitment_wait: Duration::ZERO,
             commitment_waiters: Semaphore::new(COMMITMENT_WAIT_MAX_WAITERS),
+            resume_max_replay: None,
             #[cfg(test)]
             pauses: Pauses::default(),
             #[cfg(test)]
@@ -457,6 +479,13 @@ impl HeadCache {
         self
     }
 
+    /// Keeps verified finalized slots across a reconnect while the replay to prove them
+    /// spans at most `max_replay_slots`. `None` clears every slot, as without the option.
+    pub(crate) fn with_resume(mut self, max_replay_slots: Option<u64>) -> Self {
+        self.resume_max_replay = max_replay_slots;
+        self
+    }
+
     pub(crate) fn latest_slot(&self) -> u64 {
         self.latest_slot.load(Ordering::Relaxed)
     }
@@ -500,6 +529,10 @@ impl HeadCache {
     }
 
     pub(crate) fn block_time_for_slot(&self, slot: u64) -> Option<i64> {
+        let view = self.banks.read().expect("head bank lock");
+        if view.hides(slot) {
+            return None;
+        }
         self.slot_block_time.get(&slot).map(|value| *value.value())
     }
 
@@ -512,11 +545,11 @@ impl HeadCache {
         &self,
         min_commitment: CommitmentLevel,
     ) -> Option<u64> {
-        let _view = self.banks.read().expect("head bank lock");
+        let view = self.banks.read().expect("head bank lock");
         let mut latest: Option<u64> = None;
         for entry in self.slot_block_height.iter() {
             let slot = *entry.key();
-            if !commitment_meets(self.slot_commitment(slot), min_commitment) {
+            if view.hides(slot) || !commitment_meets(self.slot_commitment(slot), min_commitment) {
                 continue;
             }
             let height = *entry.value();
@@ -529,9 +562,12 @@ impl HeadCache {
         &self,
         min_commitment: CommitmentLevel,
     ) -> Option<(u64, [u8; 32], u64)> {
-        let _view = self.banks.read().expect("head bank lock");
+        let view = self.banks.read().expect("head bank lock");
         let latest_slot = self.latest_slot();
-        if latest_slot != 0 && commitment_meets(self.slot_commitment(latest_slot), min_commitment) {
+        if latest_slot != 0
+            && !view.hides(latest_slot)
+            && commitment_meets(self.slot_commitment(latest_slot), min_commitment)
+        {
             let blockhash = self.slot_blockhash.get(&latest_slot).map(|v| *v.value());
             let height = self.slot_block_height.get(&latest_slot).map(|h| *h.value());
             if let (Some(blockhash), Some(height)) = (blockhash, height) {
@@ -542,7 +578,7 @@ impl HeadCache {
         let mut best: Option<(u64, [u8; 32], u64)> = None;
         for entry in self.slot_blockhash.iter() {
             let slot = *entry.key();
-            if !commitment_meets(self.slot_commitment(slot), min_commitment) {
+            if view.hides(slot) || !commitment_meets(self.slot_commitment(slot), min_commitment) {
                 continue;
             }
             let Some(height) = self.slot_block_height.get(&slot).map(|h| *h.value()) else {
@@ -563,14 +599,14 @@ impl HeadCache {
         min_block_height: u64,
         min_commitment: CommitmentLevel,
     ) -> Option<bool> {
-        let _view = self.banks.read().expect("head bank lock");
+        let view = self.banks.read().expect("head bank lock");
         let mut found_at_commitment = false;
         for entry in self.slot_blockhash.iter() {
             if *entry.value() != blockhash {
                 continue;
             }
             let slot = *entry.key();
-            if !commitment_meets(self.slot_commitment(slot), min_commitment) {
+            if view.hides(slot) || !commitment_meets(self.slot_commitment(slot), min_commitment) {
                 continue;
             }
             let Some(height) = self.slot_block_height.get(&slot).map(|h| *h.value()) else {
@@ -601,7 +637,7 @@ impl HeadCache {
     }
 
     pub(crate) fn latest_slot_at_least(&self, min_commitment: CommitmentLevel) -> u64 {
-        let _view = self.banks.read().expect("head bank lock");
+        let view = self.banks.read().expect("head bank lock");
         if min_commitment == CommitmentLevel::Processed {
             return self.latest_slot();
         }
@@ -610,7 +646,7 @@ impl HeadCache {
         for entry in self.slot_commitment.iter() {
             let slot = *entry.key();
             let commitment = *entry.value();
-            if slot > latest && commitment_meets(commitment, min_commitment) {
+            if slot > latest && !view.hides(slot) && commitment_meets(commitment, min_commitment) {
                 latest = slot;
             }
         }
@@ -622,13 +658,14 @@ impl HeadCache {
         min_commitment: CommitmentLevel,
         clickhouse_slot: u64,
     ) -> Option<TransactionCountOverlay> {
-        let _view = self.banks.read().expect("head bank lock");
+        let view = self.banks.read().expect("head bank lock");
         let mut candidate_tips = self
             .slot_block_metadata
             .iter()
             .filter_map(|entry| {
                 let slot = *entry.key();
-                commitment_meets(self.slot_commitment(slot), min_commitment).then_some(slot)
+                (!view.hides(slot) && commitment_meets(self.slot_commitment(slot), min_commitment))
+                    .then_some(slot)
             })
             .collect::<Vec<_>>();
         candidate_tips.sort_unstable_by(|lhs, rhs| rhs.cmp(lhs));
@@ -655,6 +692,7 @@ impl HeadCache {
                 }
 
                 if metadata.parent_slot >= current_slot
+                    || view.hides(metadata.parent_slot)
                     || !self.slot_block_metadata.contains_key(&metadata.parent_slot)
                 {
                     break;
@@ -689,8 +727,9 @@ impl HeadCache {
     }
 
     pub(crate) fn signature_position(&self, signature: &Signature) -> Option<SlotIndex> {
-        let _view = self.banks.read().expect("head bank lock");
-        self.meta_by_signature.get(signature).map(|meta| meta.pos)
+        let view = self.banks.read().expect("head bank lock");
+        let pos = self.meta_by_signature.get(signature)?.pos;
+        (!view.hides(pos.slot)).then_some(pos)
     }
 
     pub(crate) fn get_tx(
@@ -698,9 +737,11 @@ impl HeadCache {
         signature: &Signature,
         min_commitment: CommitmentLevel,
     ) -> Option<Arc<StoredTransactionRecord>> {
-        let _view = self.banks.read().expect("head bank lock");
+        let view = self.banks.read().expect("head bank lock");
         let meta = self.meta_by_signature.get(signature)?;
-        if !commitment_meets(self.meta_commitment(&meta), min_commitment) {
+        if view.hides(meta.pos.slot)
+            || !commitment_meets(self.meta_commitment(&meta), min_commitment)
+        {
             return None;
         }
         self.tx_by_signature.get(signature).map(|v| v.clone())
@@ -757,10 +798,10 @@ impl HeadCache {
 
     /// Whether the head holds `signature` at any commitment, in `slot` when one is given.
     fn holds_signature(&self, signature: &Signature, slot: Option<u64>) -> bool {
-        let _view = self.banks.read().expect("head bank lock");
-        self.meta_by_signature
-            .get(signature)
-            .is_some_and(|meta| slot.is_none_or(|slot| slot == meta.pos.slot))
+        let view = self.banks.read().expect("head bank lock");
+        self.meta_by_signature.get(signature).is_some_and(|meta| {
+            !view.hides(meta.pos.slot) && slot.is_none_or(|slot| slot == meta.pos.slot)
+        })
     }
 
     pub(crate) fn get_meta(
@@ -768,9 +809,11 @@ impl HeadCache {
         signature: &Signature,
         min_commitment: CommitmentLevel,
     ) -> Option<Arc<HeadTxMeta>> {
-        let _view = self.banks.read().expect("head bank lock");
+        let view = self.banks.read().expect("head bank lock");
         let meta = self.meta_by_signature.get(signature)?;
-        if !commitment_meets(self.meta_commitment(&meta), min_commitment) {
+        if view.hides(meta.pos.slot)
+            || !commitment_meets(self.meta_commitment(&meta), min_commitment)
+        {
             return None;
         }
         Some(meta.clone())
@@ -800,8 +843,8 @@ impl HeadCache {
             TransactionDetails::Full | TransactionDetails::Accounts
         );
         let (metadata, mut ordered) = {
-            let _view = self.banks.read().expect("head bank lock");
-            if !commitment_meets(self.slot_commitment(slot), min_commitment) {
+            let view = self.banks.read().expect("head bank lock");
+            if view.hides(slot) || !commitment_meets(self.slot_commitment(slot), min_commitment) {
                 return None;
             }
 
@@ -888,9 +931,9 @@ impl HeadCache {
         slot: u64,
         min_commitment: CommitmentLevel,
     ) -> Option<([u8; 32], CommitmentLevel)> {
-        let _view = self.banks.read().expect("head bank lock");
+        let view = self.banks.read().expect("head bank lock");
         let commitment = self.slot_commitment(slot);
-        if !commitment_meets(commitment, min_commitment) {
+        if view.hides(slot) || !commitment_meets(commitment, min_commitment) {
             return None;
         }
         let blockhash = self.slot_block_metadata.get(&slot)?.blockhash;
@@ -905,7 +948,7 @@ impl HeadCache {
         limit: usize,
         min_commitment: CommitmentLevel,
     ) -> Vec<Arc<HeadTxMeta>> {
-        let _view = self.banks.read().expect("head bank lock");
+        let view = self.banks.read().expect("head bank lock");
         let Some(keys) = self.sigs_by_address.get(address) else {
             return Vec::new();
         };
@@ -922,7 +965,9 @@ impl HeadCache {
             {
                 continue;
             }
-            if !commitment_meets(self.slot_commitment(key.pos.slot), min_commitment) {
+            if view.hides(key.pos.slot)
+                || !commitment_meets(self.slot_commitment(key.pos.slot), min_commitment)
+            {
                 continue;
             }
             let Some(meta) = self.meta_by_signature.get(&key.signature) else {
@@ -969,6 +1014,11 @@ impl HeadCache {
         proof.invalidate(slot);
         proof.retain(self.latest_slot(), self.retain_slots);
         drop(proof);
+        self.remove_slot_rows(slot, kind);
+    }
+
+    /// Removes the rows of `slot` and leaves the coverage proof unchanged.
+    fn remove_slot_rows(&self, slot: u64, kind: HeadBankEventKind) {
         self.slot_commitment.remove(&slot);
         self.slot_block_height.remove(&slot);
         if let Some((_, blockhash)) = self.slot_blockhash.remove(&slot) {
@@ -1255,7 +1305,8 @@ impl HeadCache {
     /// the stream loop applies both in order). `None` when the stream is disconnected,
     /// the tip has not advanced within [`coverage::TIP_MAX_AGE`], or no verified parent
     /// edge reaches the tip. A reconnect starts a new proof, so slots the head never
-    /// received are never inside it. Take it before reading head rows, and pass it to
+    /// received are never inside it; a resume adds held slots only after their proof.
+    /// Take it before reading head rows, and pass it to
     /// [`Self::address_floor`] after.
     #[cfg(feature = "disk-cache")]
     pub(crate) fn chain_floor(&self, commitment: CommitmentLevel) -> Option<u64> {
