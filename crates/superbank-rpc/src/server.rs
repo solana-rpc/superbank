@@ -508,6 +508,9 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
         warn!("SIGNATURE_STATUS_HISTORY_CACHE_ENTRIES > 0 but {reason}");
     }
 
+    let hydration_permits = args.hydration_cpu_concurrency.max(1);
+    let hydration_sem = Arc::new(tokio::sync::Semaphore::new(hydration_permits));
+    metrics::watch_hydration_semaphore(hydration_sem.clone(), hydration_permits);
     let state = Arc::new(AppState {
         ag_genesis_cert,
         clickhouse,
@@ -534,9 +537,7 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
             capture_x_subscription_id: args.metrics_capture_x_subscription_id(),
             capture_x_account_id: args.metrics_capture_x_account_id(),
         },
-        hydration_sem: Arc::new(tokio::sync::Semaphore::new(
-            args.hydration_cpu_concurrency.max(1),
-        )),
+        hydration_sem,
         get_block_hydration_parallelism: args.get_block_hydration_parallelism.max(1),
         get_transaction_inline_hydration_max_bytes: args.get_transaction_inline_hydration_max_bytes,
         block_response_cache: BlockResponseCache::new(args.get_block_response_cache_max_bytes)

@@ -8322,6 +8322,8 @@ mod get_block_footer;
 mod get_block_head_proof;
 #[cfg(feature = "grpc-head-cache")]
 mod get_block_recent_store;
+#[cfg(feature = "grpc-head-cache")]
+mod get_block_slot_age;
 #[cfg(feature = "disk-cache")]
 mod gsfa_race {
     //! getSignaturesForAddress races the local page against the primary's full page.

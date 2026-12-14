@@ -7,6 +7,7 @@ use std::fmt;
 use std::future::Future;
 #[cfg(feature = "grpc-head-cache")]
 use std::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use axum::http::{StatusCode, header};
@@ -22,6 +23,7 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
 use prometheus_client_derive_encode::EncodeLabelSet;
+use tokio::sync::Semaphore;
 use tracing::warn;
 
 /// Global metrics registry and collectors used by the RPC service.
@@ -953,7 +955,14 @@ pub struct Metrics {
     get_transaction_primary_slot_age_skipped_total: Family<SlotAgeSkipLabels, Counter>,
     get_transaction_not_found: Family<GetTransactionNotFoundLabels, Counter>,
     get_block_request_shape_total: Family<GetBlockRequestShapeLabels, Counter>,
+    get_block_slot_age: Family<GetBlockSlotAgeLabels, Histogram>,
+    get_block_slot_age_skipped_total: Family<SlotAgeSkipLabels, Counter>,
     hydration_permit_wait_seconds: Family<HydrationPermitLabels, Histogram>,
+    hydration_permit_waiters: Family<HydrationPermitLabels, Gauge>,
+    hydration_permits_limit: Gauge,
+    hydration_permits_in_use: Gauge,
+    /// The shared hydration semaphore, read at scrape time for `hydration_permits_in_use`.
+    hydration_semaphore: OnceLock<HydrationSemaphore>,
 }
 
 impl Metrics {
@@ -1832,12 +1841,43 @@ impl Metrics {
             "Parsed getBlock requests by response-shaping options and the tier that served them",
             get_block_request_shape_total.clone(),
         );
+        let get_block_slot_age =
+            Family::new_with_constructor(get_block_slot_age_histogram as fn() -> Histogram);
+        registry.register(
+            "rpc_get_block_slot_age_slots",
+            "Head tip minus requested slot of getBlock requests by the tier that took them, including timed-out requests",
+            get_block_slot_age.clone(),
+        );
+        let get_block_slot_age_skipped_total = Family::<SlotAgeSkipLabels, Counter>::default();
+        registry.register(
+            "rpc_get_block_slot_age_skipped",
+            "getBlock requests not recorded in the slot-age histogram, by reason",
+            get_block_slot_age_skipped_total.clone(),
+        );
         let hydration_permit_wait_seconds =
             Family::new_with_constructor(serving_latency_histogram as fn() -> Histogram);
         registry.register(
             "hydration_permit_wait_seconds",
             "Wait for a HYDRATION_CPU_CONCURRENCY permit by method, including cancelled waits",
             hydration_permit_wait_seconds.clone(),
+        );
+        let hydration_permit_waiters = Family::<HydrationPermitLabels, Gauge>::default();
+        registry.register(
+            "hydration_permit_waiters",
+            "Requests waiting for a HYDRATION_CPU_CONCURRENCY permit, by method",
+            hydration_permit_waiters.clone(),
+        );
+        let hydration_permits_limit = Gauge::default();
+        registry.register(
+            "hydration_permits_limit",
+            "HYDRATION_CPU_CONCURRENCY permits in the shared hydration semaphore",
+            hydration_permits_limit.clone(),
+        );
+        let hydration_permits_in_use = Gauge::default();
+        registry.register(
+            "hydration_permits_in_use",
+            "HYDRATION_CPU_CONCURRENCY permits held at scrape time, across all methods",
+            hydration_permits_in_use.clone(),
         );
 
         // Register process metrics to expose basic runtime health info (CPU, memory).
@@ -2041,7 +2081,13 @@ impl Metrics {
             get_transaction_primary_slot_age_skipped_total,
             get_transaction_not_found,
             get_block_request_shape_total,
+            get_block_slot_age,
+            get_block_slot_age_skipped_total,
             hydration_permit_wait_seconds,
+            hydration_permit_waiters,
+            hydration_permits_limit,
+            hydration_permits_in_use,
+            hydration_semaphore: OnceLock::new(),
         }
     }
 
@@ -2517,10 +2563,33 @@ impl Metrics {
     }
 
     pub fn export(&self) -> Result<Vec<u8>, String> {
+        self.refresh_hydration_permits_in_use();
         let mut buffer = String::new();
         encode(&mut buffer, &self.registry)
             .map_err(|e| format!("failed to encode metrics: {e}"))?;
         Ok(buffer.into_bytes())
+    }
+
+    fn watch_hydration_semaphore(&self, semaphore: Arc<Semaphore>, limit: usize) {
+        if self
+            .hydration_semaphore
+            .set(HydrationSemaphore { semaphore, limit })
+            .is_ok()
+        {
+            self.hydration_permits_limit
+                .set(i64::try_from(limit).unwrap_or(i64::MAX));
+        }
+    }
+
+    /// Reads the permits in use from the semaphore, so requests pay nothing for the gauge.
+    fn refresh_hydration_permits_in_use(&self) {
+        if let Some(hydration) = self.hydration_semaphore.get() {
+            let in_use = hydration
+                .limit
+                .saturating_sub(hydration.semaphore.available_permits());
+            self.hydration_permits_in_use
+                .set(i64::try_from(in_use).unwrap_or(i64::MAX));
+        }
     }
 
     #[cfg(feature = "grpc-head-cache")]
@@ -3544,10 +3613,75 @@ const PRIMARY_SLOT_AGE_BUCKETS: [f64; 19] = [
 
 /// Bounds placed before the primary epoch bounds: 1,000 slots, just past a 600-slot head-cache
 /// window that serves younger hits, then 10 min, 30 min, 1 h, 3 h, 6 h and 12 h at 400 ms slots.
-#[cfg(feature = "disk-cache")]
 const DISK_CACHE_SLOT_AGE_FINE_BUCKETS: [f64; 7] = [
     1_000.0, 1_500.0, 4_500.0, 9_000.0, 27_000.0, 54_000.0, 108_000.0,
 ];
+
+/// getBlock bounds below the disk-cache bounds: 2 slots is a client at the tip, and 32 to 600
+/// slots fall inside a head-cache window.
+const GET_BLOCK_HEAD_SLOT_AGE_BUCKETS: [f64; 7] = [2.0, 8.0, 32.0, 64.0, 150.0, 300.0, 600.0];
+
+fn get_block_slot_age_histogram() -> Histogram {
+    Histogram::new(
+        GET_BLOCK_HEAD_SLOT_AGE_BUCKETS
+            .into_iter()
+            .chain(DISK_CACHE_SLOT_AGE_FINE_BUCKETS)
+            .chain(PRIMARY_SLOT_AGE_BUCKETS),
+    )
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct GetBlockSlotAgeLabels {
+    tier: &'static str,
+}
+
+/// Records how far behind the head tip a getBlock request is, in slots, under the tier that
+/// took it.
+pub(crate) fn get_block_slot_age(tier: &'static str, slots: u64) {
+    metrics()
+        .get_block_slot_age
+        .get_or_create(&GetBlockSlotAgeLabels { tier })
+        .observe(slots as f64);
+}
+
+/// Counts a getBlock request left out of the slot-age histogram because no usable tip was
+/// cached (`no_tip`, `stale_tip`).
+pub(crate) fn get_block_slot_age_skipped(reason: &'static str) {
+    metrics()
+        .get_block_slot_age_skipped_total
+        .get_or_create(&SlotAgeSkipLabels { reason })
+        .inc();
+}
+
+/// Requests of `tier` with an age above bound `above` and at most bound `upto`, from one export.
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn get_block_slot_age_between_for_tests(
+    tier: &'static str,
+    above: &str,
+    upto: &str,
+) -> u64 {
+    let exported =
+        String::from_utf8(metrics().export().expect("metrics export")).expect("metrics are UTF-8");
+    let tier = format!("tier=\"{tier}\"");
+    let bucket = |le: &str| {
+        let le = format!("le=\"{le}\"");
+        exported
+            .lines()
+            .filter(|line| line.starts_with("superbank_rpc_get_block_slot_age_slots_bucket{"))
+            .find(|line| line.contains(&tier) && line.contains(&le))
+            .and_then(|line| line.rsplit(' ').next())
+            .map_or(0, |count| count.parse::<u64>().expect("numeric count"))
+    };
+    bucket(upto) - bucket(above)
+}
+
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn get_block_slot_age_skipped_count_for_tests(reason: &'static str) -> u64 {
+    metrics()
+        .get_block_slot_age_skipped_total
+        .get_or_create(&SlotAgeSkipLabels { reason })
+        .get()
+}
 
 /// Records how far behind the finalized tip a getTransaction result served by primary
 /// ClickHouse is, in slots.
@@ -3668,23 +3802,44 @@ struct HydrationPermitLabels {
     method: &'static str,
 }
 
-/// Records one hydration permit wait for `method` when dropped, so cancelled waits count too.
+#[derive(Debug)]
+struct HydrationSemaphore {
+    semaphore: Arc<Semaphore>,
+    limit: usize,
+}
+
+/// Exports `limit` and the permits in use of the shared hydration semaphore. Only the first call
+/// takes effect.
+pub(crate) fn watch_hydration_semaphore(semaphore: Arc<Semaphore>, limit: usize) {
+    metrics().watch_hydration_semaphore(semaphore, limit);
+}
+
+/// Counts one hydration permit waiter for `method` and records its wait when dropped, so
+/// cancelled waits count too.
 pub(crate) struct HydrationPermitWait {
     method: &'static str,
     started: Instant,
+    waiters: Gauge,
 }
 
 impl HydrationPermitWait {
     pub(crate) fn start(method: &'static str) -> Self {
+        let waiters = metrics()
+            .hydration_permit_waiters
+            .get_or_create(&HydrationPermitLabels { method })
+            .clone();
+        waiters.inc();
         Self {
             method,
             started: Instant::now(),
+            waiters,
         }
     }
 }
 
 impl Drop for HydrationPermitWait {
     fn drop(&mut self) {
+        self.waiters.dec();
         metrics()
             .hydration_permit_wait_seconds
             .get_or_create(&HydrationPermitLabels {
@@ -3961,5 +4116,94 @@ mod tests {
         assert!(exported.contains(&bucket("27000.0", 1)), "{exported}");
         assert!(exported.contains(&bucket("54000.0", 2)), "{exported}");
         assert!(exported.contains(&format!("{name}_count 2")), "{exported}");
+    }
+
+    #[test]
+    fn get_block_slot_age_adds_head_bounds_to_the_disk_cache_bounds() {
+        let metrics = Metrics::new();
+        let histogram = |tier| {
+            metrics
+                .get_block_slot_age
+                .get_or_create(&GetBlockSlotAgeLabels { tier })
+                .clone()
+        };
+        histogram("head_cache").observe(0.0);
+        histogram("head_cache").observe(700.0);
+        let exported = String::from_utf8(metrics.export().expect("metrics export"))
+            .expect("metrics are UTF-8");
+        let name = "superbank_rpc_get_block_slot_age_slots";
+        let expected: Vec<f64> = GET_BLOCK_HEAD_SLOT_AGE_BUCKETS
+            .into_iter()
+            .chain(DISK_CACHE_SLOT_AGE_FINE_BUCKETS)
+            .chain(PRIMARY_SLOT_AGE_BUCKETS)
+            .collect();
+        assert_eq!(exported_buckets(&exported, name), expected);
+        let bucket = |le: &str| {
+            exported
+                .lines()
+                .find(|line| {
+                    line.starts_with(&format!("{name}_bucket{{"))
+                        && line.contains("tier=\"head_cache\"")
+                        && line.contains(&format!("le=\"{le}\""))
+                })
+                .and_then(|line| line.rsplit(' ').next())
+                .unwrap_or_else(|| panic!("no {le} bucket: {exported}"))
+                .to_string()
+        };
+        assert_eq!(bucket("2.0"), "1");
+        assert_eq!(bucket("600.0"), "1");
+        assert_eq!(bucket("1000.0"), "2");
+    }
+
+    #[test]
+    fn hydration_permits_in_use_are_read_at_scrape_time() {
+        let metrics = Metrics::new();
+        let in_use = |metrics: &Metrics| {
+            let exported = String::from_utf8(metrics.export().expect("metrics export"))
+                .expect("metrics are UTF-8");
+            let value = |name: &str| {
+                exported
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("{name} ")))
+                    .map(str::to_string)
+            };
+            (
+                value("superbank_hydration_permits_limit"),
+                value("superbank_hydration_permits_in_use"),
+            )
+        };
+        assert_eq!(in_use(&metrics), (Some("0".into()), Some("0".into())));
+
+        let semaphore = Arc::new(Semaphore::new(4));
+        metrics.watch_hydration_semaphore(semaphore.clone(), 4);
+        let held: Vec<_> = (0..3)
+            .map(|_| semaphore.clone().try_acquire_owned().expect("free permit"))
+            .collect();
+        assert_eq!(in_use(&metrics), (Some("4".into()), Some("3".into())));
+        drop(held);
+        assert_eq!(in_use(&metrics), (Some("4".into()), Some("0".into())));
+
+        // Only the first semaphore is watched.
+        metrics.watch_hydration_semaphore(Arc::new(Semaphore::new(9)), 9);
+        assert_eq!(in_use(&metrics), (Some("4".into()), Some("0".into())));
+    }
+
+    #[test]
+    fn hydration_permit_waiters_count_open_waits() {
+        // No other test waits under this method label.
+        let method = "hydrationWaiterTest";
+        let waiters = || {
+            metrics()
+                .hydration_permit_waiters
+                .get_or_create(&HydrationPermitLabels { method })
+                .get()
+        };
+        let first = HydrationPermitWait::start(method);
+        let second = HydrationPermitWait::start(method);
+        assert_eq!(waiters(), 2);
+        drop(first);
+        assert_eq!(waiters(), 1);
+        drop(second);
+        assert_eq!(waiters(), 0);
     }
 }

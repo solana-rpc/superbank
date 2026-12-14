@@ -1692,6 +1692,7 @@ async fn respond_from_recent_store(
                 .map_err(RecentBuildError::from)
         }
     };
+    route.get_block_recent_store(true);
     let built = state.recent_block_responses.get_or_build(key, build).await;
     let built = match built {
         Ok((body, access)) => {
@@ -1708,7 +1709,10 @@ async fn respond_from_recent_store(
         }
         Err(err) => {
             let err = match err.as_ref() {
-                RecentBuildError::Unavailable => return None,
+                RecentBuildError::Unavailable => {
+                    route.get_block_recent_store(false);
+                    return None;
+                }
                 RecentBuildError::UnsupportedTransactionVersion(version) => {
                     BlockResultBuildError::UnsupportedTransactionVersion(*version)
                 }
@@ -1798,6 +1802,32 @@ fn parse_block_config(mut value: Value) -> Result<(RpcBlockConfig, bool), String
     Ok((config, footer))
 }
 
+/// Head tip minus `slot`. The head's latest slot is one atomic read, so a request does not scan
+/// the head for its finalized tip. Without a head tip, the fresh latest-slot cache is used.
+fn get_block_slot_age(state: &AppState, slot: u64) -> Result<u64, &'static str> {
+    #[cfg(feature = "grpc-head-cache")]
+    let head_tip = state
+        .head_cache
+        .as_ref()
+        .map_or(0, |cache| cache.latest_slot());
+    #[cfg(not(feature = "grpc-head-cache"))]
+    let head_tip = 0;
+    let cache = &state.latest_slot_cache;
+    let tip = if head_tip > 0 {
+        head_tip
+    } else {
+        super::transactions::pick_slot_age_tip(
+            0,
+            cache.value.load(std::sync::atomic::Ordering::Relaxed),
+            cache
+                .last_updated_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+            crate::util::current_time_millis(),
+        )?
+    };
+    Ok(tip.saturating_sub(slot))
+}
+
 pub(crate) async fn handle_get_block(
     state: Arc<AppState>,
     id: Value,
@@ -1850,6 +1880,7 @@ pub(crate) async fn handle_get_block(
         ));
     }
     route.get_block_shape(fetch_plan.shape(commitment.commitment));
+    route.get_block_slot_age(get_block_slot_age(state.as_ref(), slot));
 
     // Entries are only ever built from finalized data (see the per-tier keys
     // below), so an entry proves the slot is finalized. A confirmed request for
