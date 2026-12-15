@@ -729,6 +729,12 @@ struct RecentStoreEvictionLabels {
 
 #[cfg(feature = "grpc-head-cache")]
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PrebuildEventAgeLabels {
+    stage: &'static str,
+}
+
+#[cfg(feature = "grpc-head-cache")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct HeadCacheCommitmentWaitLabels {
     outcome: &'static str,
 }
@@ -881,6 +887,12 @@ pub struct Metrics {
     get_block_recent_store_prebuilds: Family<RecentStoreOutcomeLabels, Counter>,
     #[cfg(feature = "grpc-head-cache")]
     get_block_recent_store_evictions: Family<RecentStoreEvictionLabels, Counter>,
+    #[cfg(feature = "grpc-head-cache")]
+    get_block_prebuild_queue_depth: Gauge,
+    #[cfg(feature = "grpc-head-cache")]
+    get_block_prebuild_queue_drops: Family<RecentStoreEvictionLabels, Counter>,
+    #[cfg(feature = "grpc-head-cache")]
+    get_block_prebuild_event_age_seconds: Family<PrebuildEventAgeLabels, Histogram>,
     #[cfg(feature = "grpc-head-cache")]
     get_block_recent_store_entries: Gauge,
     #[cfg(feature = "grpc-head-cache")]
@@ -1110,6 +1122,13 @@ impl Metrics {
         let get_block_recent_store_prebuilds = Family::default();
         #[cfg(feature = "grpc-head-cache")]
         let get_block_recent_store_evictions = Family::default();
+        #[cfg(feature = "grpc-head-cache")]
+        let get_block_prebuild_queue_depth = Gauge::default();
+        #[cfg(feature = "grpc-head-cache")]
+        let get_block_prebuild_queue_drops = Family::default();
+        #[cfg(feature = "grpc-head-cache")]
+        let get_block_prebuild_event_age_seconds =
+            Family::new_with_constructor(latency_histogram as fn() -> Histogram);
         #[cfg(feature = "grpc-head-cache")]
         let get_block_recent_store_entries = Gauge::default();
         #[cfg(feature = "grpc-head-cache")]
@@ -1596,6 +1615,21 @@ impl Metrics {
                 get_block_recent_store_evictions.clone(),
             );
             registry.register(
+                "get_block_prebuild_queue_depth",
+                "Recent getBlock prebuilds that wait for a permit",
+                get_block_prebuild_queue_depth.clone(),
+            );
+            registry.register(
+                "get_block_prebuild_queue_drops",
+                "Queued recent getBlock prebuilds removed before a permit, by reason",
+                get_block_prebuild_queue_drops.clone(),
+            );
+            registry.register(
+                "get_block_prebuild_event_age_seconds",
+                "Age of the confirmed head event when the store task receives it and when its prebuild gets a permit",
+                get_block_prebuild_event_age_seconds.clone(),
+            );
+            registry.register(
                 "get_block_recent_store_entries",
                 "Serialized results held by the recent getBlock store",
                 get_block_recent_store_entries.clone(),
@@ -2037,6 +2071,12 @@ impl Metrics {
             get_block_recent_store_prebuilds,
             #[cfg(feature = "grpc-head-cache")]
             get_block_recent_store_evictions,
+            #[cfg(feature = "grpc-head-cache")]
+            get_block_prebuild_queue_depth,
+            #[cfg(feature = "grpc-head-cache")]
+            get_block_prebuild_queue_drops,
+            #[cfg(feature = "grpc-head-cache")]
+            get_block_prebuild_event_age_seconds,
             #[cfg(feature = "grpc-head-cache")]
             get_block_recent_store_entries,
             #[cfg(feature = "grpc-head-cache")]
@@ -3192,6 +3232,46 @@ pub(crate) fn get_block_recent_store_prebuild(outcome: &'static str) {
         .get_block_recent_store_prebuilds
         .get_or_create(&RecentStoreOutcomeLabels { outcome })
         .inc();
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn get_block_recent_store_prebuilds(outcome: &'static str, count: u64) {
+    metrics()
+        .get_block_recent_store_prebuilds
+        .get_or_create(&RecentStoreOutcomeLabels { outcome })
+        .inc_by(count);
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn get_block_prebuild_queue_depth(entries: usize) {
+    metrics()
+        .get_block_prebuild_queue_depth
+        .set(clamp_i64_usize(entries));
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn get_block_prebuild_queue_drops(reason: &'static str, count: u64) {
+    metrics()
+        .get_block_prebuild_queue_drops
+        .get_or_create(&RecentStoreEvictionLabels { reason })
+        .inc_by(count);
+}
+
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn get_block_prebuild_queue_drops_count(reason: &'static str) -> u64 {
+    metrics()
+        .get_block_prebuild_queue_drops
+        .get_or_create(&RecentStoreEvictionLabels { reason })
+        .get()
+}
+
+/// `stage` is `received` or `permit`.
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn get_block_prebuild_event_age(stage: &'static str, age: std::time::Duration) {
+    metrics()
+        .get_block_prebuild_event_age_seconds
+        .get_or_create(&PrebuildEventAgeLabels { stage })
+        .observe(age.as_secs_f64());
 }
 
 #[cfg(all(feature = "grpc-head-cache", test))]

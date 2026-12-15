@@ -11,7 +11,7 @@ use solana_transaction_status::TransactionDetails;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore, broadcast};
 
 use crate::clickhouse::{
@@ -205,6 +205,8 @@ pub(crate) struct HeadBankEvent {
     pub(crate) slot: u64,
     pub(crate) blockhash: [u8; 32],
     pub(crate) kind: HeadBankEventKind,
+    /// When the bank change happened, under the bank write lock.
+    pub(crate) at: Instant,
 }
 
 /// `recv` that counts the events a lagging receiver skipped.
@@ -409,6 +411,7 @@ impl HeadCache {
                 slot,
                 blockhash,
                 kind,
+                at: Instant::now(),
             });
     }
 

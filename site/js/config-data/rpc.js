@@ -199,6 +199,20 @@ export default {
             { type: 'see', to: 'HYDRATION_CPU_CONCURRENCY' },
           ],
         }),
+        opt('GET_BLOCK_PREBUILD_MIN_DEMAND', {
+          type: 'u32',
+          default: '0',
+          text: 'Recent request lookups that a shape needs before a confirmed block queues its prebuild. Each lookup adds 1 and the count halves every 60 s, so `10` keeps a shape while it gets about one lookup every 9 s. Zero prebuilds every listed shape.',
+          requires: ['feature:grpc-head-cache'],
+          relations: [{ type: 'requires', to: 'GET_BLOCK_PREBUILD_SHAPES' }],
+        }),
+        opt('GET_BLOCK_PREBUILD_QUEUE_MAX_ENTRIES', {
+          type: 'usize',
+          default: '256',
+          text: 'Prebuilds that may wait for a permit, one per shape of a confirmed block. Each free permit takes the newest slot first, and entries more than 8 slots old leave the queue. When the queue is full, the oldest slot leaves first.',
+          requires: ['feature:grpc-head-cache'],
+          relations: [{ type: 'requires', to: 'GET_BLOCK_PREBUILD_SHAPES' }],
+        }),
       ],
     },
     {

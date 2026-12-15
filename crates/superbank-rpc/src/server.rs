@@ -600,7 +600,12 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
             let prebuild = recent_block_responses::Prebuild::new(
                 args.get_block_prebuild_shapes.0.clone(),
                 args.get_block_prebuild_concurrency,
-            );
+            )
+            .map(|prebuild| {
+                prebuild
+                    .with_min_demand(args.get_block_prebuild_min_demand)
+                    .with_queue_limit(args.get_block_prebuild_queue_max_entries)
+            });
             tokio::spawn(recent_block_responses::run(
                 state.clone(),
                 head,
@@ -763,10 +768,12 @@ fn recent_block_store(args: &RpcConfig, head_cache_running: bool) -> RecentBlock
             max_bytes,
             prebuild_shapes = shapes,
             prebuild_concurrency = args.get_block_prebuild_concurrency.max(1),
+            prebuild_min_demand = args.get_block_prebuild_min_demand,
+            prebuild_queue_max_entries = args.get_block_prebuild_queue_max_entries.max(1),
             "recent getBlock store enabled"
         );
     }
-    RecentBlockResponses::new(max_bytes)
+    RecentBlockResponses::new(max_bytes).with_prebuild_shapes(&args.get_block_prebuild_shapes.0)
 }
 
 /// Why an enabled status history cache can never skip the primary, if it cannot.

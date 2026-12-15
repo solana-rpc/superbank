@@ -1151,9 +1151,11 @@ async fn lagging_bank_event_receivers_are_counted() {
         slot,
         blockhash: [0; 32],
         kind: HeadBankEventKind::Evicted,
+        at: std::time::Instant::now(),
     };
+    let last = event(2);
     sender.send(event(1)).unwrap();
-    sender.send(event(2)).unwrap();
+    sender.send(last).unwrap();
     let before = crate::metrics::head_cache_bank_events_lagged_count();
     assert!(matches!(
         crate::head_cache::recv_bank_event(&mut receiver).await,
@@ -1164,7 +1166,7 @@ async fn lagging_bank_event_receivers_are_counted() {
         crate::head_cache::recv_bank_event(&mut receiver)
             .await
             .unwrap(),
-        event(2)
+        last
     );
 }
 
@@ -1207,6 +1209,10 @@ async fn recent_store_prebuilds_confirmed_blocks_and_drops_discarded_ones() {
     wait(|| entries() == 1).await;
     assert!(state.recent_block_responses.contains(&key));
     assert!(crate::metrics::get_block_recent_store_prebuild_count("built") > built);
+    let exported = String::from_utf8(crate::metrics::export_metrics().unwrap()).unwrap();
+    assert!(
+        exported.contains("superbank_get_block_prebuild_event_age_seconds_count{stage=\"permit\"}")
+    );
 
     cache.discard_bank(session, 42, 2);
     wait(|| entries() == 0).await;

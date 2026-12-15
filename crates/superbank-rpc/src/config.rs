@@ -819,6 +819,20 @@ pub struct RpcConfig {
     #[arg(long, env = "GET_BLOCK_PREBUILD_CONCURRENCY", default_value_t = 1)]
     pub(crate) get_block_prebuild_concurrency: usize,
 
+    #[cfg(feature = "grpc-head-cache")]
+    /// Recent request lookups a shape needs before it is prebuilt; zero prebuilds every shape.
+    #[arg(long, env = "GET_BLOCK_PREBUILD_MIN_DEMAND", default_value_t = 0)]
+    pub(crate) get_block_prebuild_min_demand: u32,
+
+    #[cfg(feature = "grpc-head-cache")]
+    /// Prebuilds that may wait for a permit; the oldest slots leave first.
+    #[arg(
+        long,
+        env = "GET_BLOCK_PREBUILD_QUEUE_MAX_ENTRIES",
+        default_value_t = crate::recent_block_responses::PREBUILD_QUEUE_DEFAULT_MAX_ENTRIES
+    )]
+    pub(crate) get_block_prebuild_queue_max_entries: usize,
+
     // --- Optional local ClickHouse cache of recent finalized slots ---
     #[cfg(feature = "disk-cache")]
     /// Enable the localhost ClickHouse forward cache of recent finalized slots.
@@ -1819,6 +1833,8 @@ mod config_tests {
         assert_eq!(cfg.get_block_recent_store_max_bytes, 0);
         assert_eq!(cfg.get_block_prebuild_shapes, PrebuildShapes::default());
         assert_eq!(cfg.get_block_prebuild_concurrency, 1);
+        assert_eq!(cfg.get_block_prebuild_min_demand, 0);
+        assert_eq!(cfg.get_block_prebuild_queue_max_entries, 256);
 
         let cfg = RpcConfig::parse_from([
             "superbank-rpc",
@@ -1829,9 +1845,15 @@ mod config_tests {
              transactionDetails=signatures,encoding=json:transactionDetails=full:rewards=false:maxSupportedTransactionVersion=0",
             "--get-block-prebuild-concurrency",
             "2",
+            "--get-block-prebuild-min-demand",
+            "10",
+            "--get-block-prebuild-queue-max-entries",
+            "64",
         ]);
         assert_eq!(cfg.get_block_recent_store_max_bytes, 1 << 30);
         assert_eq!(cfg.get_block_prebuild_concurrency, 2);
+        assert_eq!(cfg.get_block_prebuild_min_demand, 10);
+        assert_eq!(cfg.get_block_prebuild_queue_max_entries, 64);
         assert_eq!(
             cfg.get_block_prebuild_shapes.0,
             vec![
