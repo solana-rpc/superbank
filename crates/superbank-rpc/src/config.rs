@@ -5,6 +5,7 @@
 
 use std::{path::PathBuf, str::FromStr};
 
+use crate::hydration_admission::caller_cap::CallerHeader;
 use crate::solana_sdk::pubkey::Pubkey;
 use clap::{ArgAction, Parser};
 
@@ -664,6 +665,34 @@ pub struct RpcConfig {
         default_value_t = 0
     )]
     pub(crate) get_block_hydration_historical_permits: usize,
+
+    /// Hydration permits that one caller's getBlock builds from the disk cache or source
+    /// ClickHouse hold together, extra chunks included. 0 disables.
+    #[arg(
+        long,
+        env = "GET_BLOCK_HYDRATION_HISTORICAL_PERMITS_PER_CALLER",
+        default_value_t = 0
+    )]
+    pub(crate) get_block_hydration_historical_permits_per_caller: usize,
+
+    /// Builds of one caller that may wait at its per-caller cap; the next one is shed.
+    /// 0 sets no bound.
+    #[arg(
+        long,
+        env = "GET_BLOCK_HYDRATION_HISTORICAL_WAITERS_PER_CALLER",
+        default_value_t = 0
+    )]
+    pub(crate) get_block_hydration_historical_waiters_per_caller: usize,
+
+    /// Request header that names the caller for the per-caller cap (`X-Endpoint`,
+    /// `X-Subscription-ID` or `X-Account-ID`). METRICS_CAPTURE_HEADERS must list it.
+    #[arg(
+        long,
+        env = "GET_BLOCK_HYDRATION_CALLER_HEADER",
+        default_value = METRICS_CAPTURE_HEADER_X_ACCOUNT_ID,
+        value_parser = parse_caller_header
+    )]
+    pub(crate) get_block_hydration_caller_header: CallerHeader,
 
     /// getTransaction records of at most this many bytes hydrate on the async worker
     /// without a hydration permit. 0 disables.
@@ -1347,7 +1376,28 @@ fn parse_metrics_capture_header(value: &str) -> Result<String, String> {
     ))
 }
 
+fn parse_caller_header(value: &str) -> Result<CallerHeader, String> {
+    match parse_metrics_capture_header(value).as_deref() {
+        Ok(METRICS_CAPTURE_HEADER_X_ENDPOINT) => Ok(CallerHeader::Endpoint),
+        Ok(METRICS_CAPTURE_HEADER_X_SUBSCRIPTION_ID) => Ok(CallerHeader::SubscriptionId),
+        Ok(METRICS_CAPTURE_HEADER_X_ACCOUNT_ID) => Ok(CallerHeader::AccountId),
+        _ => Err(format!(
+            "unsupported caller header '{}' (supported: {METRICS_CAPTURE_HEADER_X_ENDPOINT}, {METRICS_CAPTURE_HEADER_X_SUBSCRIPTION_ID}, {METRICS_CAPTURE_HEADER_X_ACCOUNT_ID})",
+            value.trim()
+        )),
+    }
+}
+
 impl RpcConfig {
+    /// Whether METRICS_CAPTURE_HEADERS captures the header that names a caller.
+    pub(crate) fn hydration_caller_header_captured(&self) -> bool {
+        match self.get_block_hydration_caller_header {
+            CallerHeader::Endpoint => self.metrics_capture_x_endpoint(),
+            CallerHeader::SubscriptionId => self.metrics_capture_x_subscription_id(),
+            CallerHeader::AccountId => self.metrics_capture_x_account_id(),
+        }
+    }
+
     pub(crate) fn metrics_capture_x_endpoint(&self) -> bool {
         self.metrics_capture_headers
             .iter()
@@ -1400,6 +1450,7 @@ mod config_tests {
     use clap::Parser;
 
     use super::{ENV_TEST_LOCK as ENV_LOCK, RpcConfig};
+    use crate::hydration_admission::caller_cap::CallerHeader;
 
     struct EnvVarGuard {
         key: &'static str,
@@ -1656,6 +1707,12 @@ mod config_tests {
         assert_eq!(cfg.hydration_transaction_reserve, 0);
         assert_eq!(cfg.get_block_hydration_max_permits, 0);
         assert_eq!(cfg.get_block_hydration_historical_permits, 0);
+        assert_eq!(cfg.get_block_hydration_historical_permits_per_caller, 0);
+        assert_eq!(cfg.get_block_hydration_historical_waiters_per_caller, 0);
+        assert_eq!(
+            cfg.get_block_hydration_caller_header,
+            CallerHeader::AccountId
+        );
         assert_eq!(cfg.get_transaction_inline_hydration_max_bytes, 0);
         assert!(!cfg.rpc_response_gzip_enabled);
         assert!(!cfg.metrics_capture_x_endpoint());
@@ -2245,6 +2302,39 @@ mod config_tests {
         assert!(!cfg.metrics_capture_x_rpc_node());
         assert!(!cfg.metrics_capture_x_subscription_id());
         assert!(!cfg.metrics_capture_x_account_id());
+    }
+
+    #[test]
+    fn caller_header_parses_and_must_be_captured() {
+        let cfg = RpcConfig::parse_from([
+            "superbank-rpc",
+            "--get-block-hydration-caller-header",
+            "x-endpoint",
+            "--metrics-capture-header",
+            "X-Account-ID",
+        ]);
+        assert_eq!(
+            cfg.get_block_hydration_caller_header,
+            CallerHeader::Endpoint
+        );
+        assert!(!cfg.hydration_caller_header_captured());
+
+        let cfg =
+            RpcConfig::parse_from(["superbank-rpc", "--metrics-capture-header", "X-Account-ID"]);
+        assert!(cfg.hydration_caller_header_captured());
+
+        for header in ["X-RPC-Node", "X-Unknown", ""] {
+            let err = RpcConfig::try_parse_from([
+                "superbank-rpc",
+                "--get-block-hydration-caller-header",
+                header,
+            ])
+            .expect_err("only caller headers parse");
+            assert!(
+                err.to_string().contains("unsupported caller header"),
+                "{err}"
+            );
+        }
     }
 
     #[test]
