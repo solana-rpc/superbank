@@ -13,6 +13,7 @@ use solana_transaction_status::{TransactionDetails, UiTransactionEncoding};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 
+use crate::admission::get_block_queue::GetBlockOverload;
 use crate::block_response_cache::BlockResponseCacheKey;
 use crate::head_cache::{HeadBankEvent, HeadBankEventKind, HeadCache, recv_bank_event};
 use crate::metrics;
@@ -54,7 +55,15 @@ pub(crate) enum RecentBuildError {
     /// The head no longer serves a complete block with the key's blockhash.
     Unavailable,
     UnsupportedTransactionVersion(u8),
+    /// The getBlock queue shed the build; every request that waited for it gets the same answer.
+    Overloaded(GetBlockOverload),
     Failed(String),
+}
+
+impl From<GetBlockOverload> for RecentBuildError {
+    fn from(overload: GetBlockOverload) -> Self {
+        Self::Overloaded(overload)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -906,7 +915,7 @@ async fn prebuild_shape(
         Ok(RecentAccess::Built) => "built",
         Ok(RecentAccess::Hit | RecentAccess::Merged) => "present",
         Err(err) => match err.as_ref() {
-            RecentBuildError::Unavailable => "dropped",
+            RecentBuildError::Unavailable | RecentBuildError::Overloaded(_) => "dropped",
             RecentBuildError::UnsupportedTransactionVersion(_) | RecentBuildError::Failed(_) => {
                 "failed"
             }

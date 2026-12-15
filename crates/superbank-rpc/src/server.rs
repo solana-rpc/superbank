@@ -24,6 +24,7 @@ use tower_http::{
 };
 use tracing::{info, warn};
 
+use crate::admission::get_block_queue::{GetBlockQueue, GetBlockQueueLimits};
 use crate::admission::{BackendAdmission, GlobalAdmissionLayer};
 use crate::block_response_cache::BlockResponseCache;
 use crate::clickhouse::{
@@ -274,6 +275,30 @@ fn backend_admission(args: &RpcConfig) -> Option<Arc<BackendAdmission>> {
     Some(admission)
 }
 
+fn get_block_queue(args: &RpcConfig) -> RpcResult<GetBlockQueue> {
+    let limits = GetBlockQueueLimits {
+        max_pending: args.get_block_queue_max_pending,
+        max_pending_bytes: args.get_block_queue_max_pending_bytes,
+        min_remaining: Duration::from_millis(args.get_block_queue_min_remaining_ms),
+    };
+    if args.get_block_queue_min_remaining_ms > 0
+        && args.get_block_queue_min_remaining_ms >= args.rpc_request_timeout_ms
+    {
+        return Err(RpcError::Config(
+            "GET_BLOCK_QUEUE_MIN_REMAINING_MS must be below RPC_REQUEST_TIMEOUT_MS".to_string(),
+        ));
+    }
+    if limits != GetBlockQueueLimits::default() {
+        info!(
+            max_pending = limits.max_pending,
+            max_pending_bytes = limits.max_pending_bytes,
+            min_remaining_ms = args.get_block_queue_min_remaining_ms,
+            "getBlock queue limits enabled"
+        );
+    }
+    Ok(GetBlockQueue::new(limits))
+}
+
 pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
     info!("Starting Solana RPC server on {}:{}", args.host, args.port);
     let rpc_parameter_filters =
@@ -311,6 +336,7 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
     }
     validate_query_resource_limits(&args)?;
     let hydration = hydration_admission(&args)?;
+    let get_block_queue = get_block_queue(&args)?;
 
     if args.get_inflation_reward_max_addresses == 0 {
         warn!("getInflationReward address admission limit is disabled");
@@ -577,6 +603,7 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
             Duration::from_secs(args.get_transaction_primary_cache_ttl_secs),
         ),
         get_block_response_cache_share_confirmed: args.get_block_response_cache_share_confirmed,
+        get_block_queue,
         status_history_cache: StatusHistoryCache::new(
             args.signature_status_history_cache_entries,
             args.signature_status_history_cache_max_bytes,
@@ -1416,6 +1443,19 @@ mod tests {
                 historical: 2,
             }
         );
+    }
+
+    #[test]
+    fn get_block_queue_min_remaining_must_stay_below_the_request_timeout() {
+        use clap::Parser;
+
+        let _env_lock = crate::config::ENV_TEST_LOCK.lock().expect("env lock");
+        let mut cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert!(super::get_block_queue(&cfg).is_ok());
+        cfg.get_block_queue_min_remaining_ms = cfg.rpc_request_timeout_ms;
+        assert!(super::get_block_queue(&cfg).is_err());
+        cfg.get_block_queue_min_remaining_ms = cfg.rpc_request_timeout_ms - 1;
+        assert!(super::get_block_queue(&cfg).is_ok());
     }
 
     #[test]

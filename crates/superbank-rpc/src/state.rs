@@ -12,6 +12,7 @@ use solana_epoch_schedule::EpochSchedule;
 use tokio::sync::futures::OwnedNotified;
 use tokio::sync::{Mutex, Notify, Semaphore};
 
+use crate::admission::get_block_queue::GetBlockQueue;
 use crate::block_response_cache::BlockResponseCache;
 use crate::clickhouse::ClickHouseClient;
 use crate::get_transaction_primary_cache::PrimaryTransactionCache;
@@ -61,6 +62,8 @@ pub(crate) struct AppState {
     pub(crate) block_response_cache: BlockResponseCache,
     pub(crate) get_transaction_primary_cache: PrimaryTransactionCache,
     pub(crate) get_block_response_cache_share_confirmed: bool,
+    /// getBlock builds that load or hold a payload while they wait for a hydration permit.
+    pub(crate) get_block_queue: GetBlockQueue,
     /// Primary no-row answers for history status searches (disabled unless sized).
     #[cfg_attr(
         not(all(feature = "disk-cache", feature = "grpc-head-cache")),
