@@ -112,9 +112,6 @@ base64 = "0.22"
 clickhouse = { version = "0.15", features = ["test-util"] }
 tempfile = "3"
 
-[target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
-
 [build-dependencies]
 tonic-prost-build = { version = "0.14.5", optional = true }
 
