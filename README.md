@@ -196,6 +196,8 @@ Address history requests share a separate `DISK_CACHE_ADDRESS_QUERY_TIMEOUT_MS` 
 (default `100` ms) across signature bounds, address scans, and transaction hydration. Expiry
 falls back to primary ClickHouse; the general cache and maintenance deadlines remain independent.
 
+With `GSFA_RACE_PRIMARY=false`, `getSignaturesForAddress` keeps the primary page below the local coverage floor in memory. `DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS` (default `600`) bounds how long a primary backfill below the floor stays unseen, and `DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES` (default 64 MiB) bounds memory; `0` for either disables the cache. See the [disk cache section](crates/superbank-rpc/README.md#optional-local-clickhouse-forward-cache-disk-cache).
+
 The RPC server bounds primary signature-status history work with
 `GET_SIGNATURE_STATUSES_MAX_CONCURRENCY` (default `4`) and
 `GET_SIGNATURE_STATUSES_MAX_THREADS` (default `2`). `CLICKHOUSE_CLUSTER` identifies the primary

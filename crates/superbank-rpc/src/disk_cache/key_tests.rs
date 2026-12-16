@@ -472,6 +472,8 @@ pub(super) fn config(url: String, database: String) -> DiskCacheConfig {
         address_query_timeout: Duration::from_millis(100),
         gsfa_empty_watermark_ttl: Duration::ZERO,
         gsfa_empty_watermark_max_entries: 1,
+        gsfa_below_floor_ttl: Duration::ZERO,
+        gsfa_below_floor_max_bytes: 0,
         key_index_max_memory_bytes: 128 * 1024 * 1024,
         query_concurrency: 2,
         background_query_concurrency: 2,
@@ -1455,6 +1457,8 @@ mod address_budget;
 mod agave43;
 
 mod gsfa_cursor_watermark;
+
+mod gsfa_below_floor;
 
 mod part_layout;
 

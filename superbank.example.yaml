@@ -13,6 +13,9 @@
 # a null primary answer skips the primary on repeat while the head and disk caches
 # prove it still stands. GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES=67108864 and
 # GET_TRANSACTION_HISTORY_CACHE_TTL_SECS=300 also bound it.
+# DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS=600 and DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES=67108864
+# bound the in-memory cache of primary getSignaturesForAddress pages below the local
+# coverage floor (GSFA_RACE_PRIMARY=false only); 0 for either disables it.
 #
 # The AG_GENESIS_CERT_RPC_* certificate source settings are CLI/env only.
 # See crates/superbank-rpc/README.md.
