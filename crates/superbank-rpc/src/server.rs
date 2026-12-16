@@ -977,9 +977,8 @@ async fn start_disk_cache(
         warn!(
             disk_cache_max_bytes = args.disk_cache_max_bytes,
             "DISK_CACHE_COMPACT_TRANSACTIONS_PARTS=true: Compact transactions parts are about 13.5% \
-             larger on disk, so a DISK_CACHE_MAX_BYTES sized for Wide parts evicts retained slots \
-             and makes the forwarder refill them repeatedly; raise the cap with this flag \
-             by the same proportion"
+             larger on disk, so a DISK_CACHE_MAX_BYTES sized for Wide parts keeps fewer slots \
+             than DISK_CACHE_RETAIN_SLOTS; raise the cap with this flag by the same proportion"
         );
     }
     if args.disk_cache_get_tx_unknown_timeout_ms > args.disk_cache_get_tx_timeout_ms {

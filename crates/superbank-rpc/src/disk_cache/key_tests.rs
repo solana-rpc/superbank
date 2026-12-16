@@ -1458,6 +1458,8 @@ mod gsfa_cursor_watermark;
 
 mod part_layout;
 
+mod byte_budget;
+
 mod status_span;
 
 #[cfg(feature = "grpc-head-cache")]

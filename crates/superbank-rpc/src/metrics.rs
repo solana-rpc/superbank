@@ -1865,7 +1865,7 @@ impl Metrics {
             );
             registry.register(
                 "disk_cache_backfill_slots_remaining",
-                "Holes remaining inside the retention window",
+                "Holes remaining between the backfill floor and the tip",
                 disk_cache_backfill_slots_remaining.clone(),
             );
             registry.register(
