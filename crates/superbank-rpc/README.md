@@ -717,6 +717,8 @@ The configured cache database is exclusively owned by this feature. A nonempty d
 
 By default, local initialization failures do not block RPC startup. Reads continue against the source cluster while a background supervisor retries local initialization. `DISK_CACHE_REQUIRED=true` makes initialization a startup requirement and makes `/health` return HTTP 503 when the local cache is not ready or cannot answer a health query.
 
+`GET /ready` on the RPC listener keeps a cold cache out of a load balancer. Set `DISK_CACHE_WARMUP_SLOTS` to the number of newest slots that the cache must cover first. After each forward round, the forwarder checks the slots from the claimable tip (the source finalized tip minus `DISK_CACHE_REPAIR_MIN_LAG_SLOTS`) down to that depth. When each of them is covered or given up, `/ready` changes from HTTP 503 to HTTP 200 and stays there until the process exits. A later gap, a fill stall or source lag does not make it fail again, so a source incident cannot remove every node at once. After a restart on a kept cache, it passes as soon as the forwarder fills the slots that arrived during the restart. `/ready` does not repeat the `/health` checks. With `DISK_CACHE_WARMUP_SLOTS=0` or the cache disabled, it always returns HTTP 200. `superbank_disk_cache_warm` is `1` after the check passes.
+
 Signature and address reads use an in-process Bloom membership index to exclude unrelated slot
 partitions before querying ClickHouse. This preserves whole-partition eviction without making
 key lookups search every retained partition. Signature status batches, pagination-bound signature
@@ -1033,6 +1035,7 @@ Configuration:
 | `--disk-cache-repair-interval-ms` | `DISK_CACHE_REPAIR_INTERVAL_MS` | `5000` | Idle wait between forward/repair planning rounds. |
 | `--disk-cache-repair-min-lag-slots` | `DISK_CACHE_REPAIR_MIN_LAG_SLOTS` | `75` | Do not claim source slots that ingestion may not have landed. |
 | `--disk-cache-given-up-retry-secs` | `DISK_CACHE_GIVEN_UP_RETRY_SECS` | `600` | Seconds before the forwarder retries a slot it gave up on after repeated incomplete source reads, in case the source has since backfilled it. A slot that is still incomplete is given up again after one more read. `0` disables retries: given-up slots stay missing until they leave the retention window or the process restarts (the previous behaviour). |
+| `--disk-cache-warmup-slots` | `DISK_CACHE_WARMUP_SLOTS` | `0` | Newest slots that the cache must cover once before `/ready` returns HTTP 200. `0` makes `/ready` always return HTTP 200. Cannot exceed `DISK_CACHE_RETAIN_SLOTS`, and needs `DISK_CACHE_BACKFILL_ENABLED=true`. |
 
 The forwarder admits all concurrent ranges through one slots-per-second token bucket. Each range streams and validates independently. Coverage is published only for a range that completes both base-table writes and transaction-count validation. For a fast initial fill on capable source and local ClickHouse instances, increase concurrency and the rate limit first, then increase slots per query if fixed query overhead dominates. Watch `superbank_disk_cache_backfill_inflight_ranges`, write latency, fill errors, and source-cluster load while tuning.
 

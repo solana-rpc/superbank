@@ -1140,6 +1140,12 @@ pub struct RpcConfig {
     #[arg(long, env = "DISK_CACHE_GIVEN_UP_RETRY_SECS", default_value_t = 600)]
     pub(crate) disk_cache_given_up_retry_secs: u64,
 
+    #[cfg(feature = "disk-cache")]
+    /// Newest claimable slots the cache must cover once before `/ready` returns 200;
+    /// `0` makes `/ready` always return 200.
+    #[arg(long, env = "DISK_CACHE_WARMUP_SLOTS", default_value_t = 0)]
+    pub(crate) disk_cache_warmup_slots: u64,
+
     // Recognize removed RocksDB settings for one release so operators receive a
     // useful error instead of silently believing they still take effect.
     #[cfg(feature = "disk-cache")]
@@ -2254,6 +2260,7 @@ mod disk_cache_config_tests {
         assert_eq!(cfg.disk_cache_repair_interval_ms, 5_000);
         assert_eq!(cfg.disk_cache_repair_min_lag_slots, 75);
         assert_eq!(cfg.disk_cache_given_up_retry_secs, 600);
+        assert_eq!(cfg.disk_cache_warmup_slots, 0);
     }
 
     #[test]
@@ -2286,6 +2293,8 @@ mod disk_cache_config_tests {
             "12",
             "--disk-cache-given-up-retry-secs",
             "0",
+            "--disk-cache-warmup-slots",
+            "218000",
         ]);
 
         assert!(cfg.disk_cache_enabled);
@@ -2305,6 +2314,7 @@ mod disk_cache_config_tests {
         assert_eq!(cfg.disk_cache_backfill_max_slots_per_sec, 200);
         assert_eq!(cfg.disk_cache_backfill_concurrency, 12);
         assert_eq!(cfg.disk_cache_given_up_retry_secs, 0);
+        assert_eq!(cfg.disk_cache_warmup_slots, 218_000);
     }
 
     #[test]

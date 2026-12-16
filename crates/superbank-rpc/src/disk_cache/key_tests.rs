@@ -457,6 +457,7 @@ pub(super) fn config(url: String, database: String) -> DiskCacheConfig {
         password: String::new(),
         required: false,
         retain_slots: 40,
+        warmup_slots: 0,
         max_bytes: 0,
         partition_slots: 10,
         query_timeout: Duration::from_secs(2),

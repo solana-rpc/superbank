@@ -8208,6 +8208,7 @@ async fn get_block_clickhouse_partial_payload_repair() {
                             password: String::new(),
                             required: false,
                             retain_slots: 1000,
+                            warmup_slots: 0,
                             max_bytes: 0,
                             key_index_max_memory_bytes: 128 * 1024 * 1024,
                             query_concurrency: 2,

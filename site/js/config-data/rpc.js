@@ -963,6 +963,11 @@ export default {
           default: '600',
           text: 'Wait before the forwarder retries a slot it gave up on, in case the source has since backfilled it. Zero keeps given-up slots missing until they leave the retention window.',
         }),
+        opt('DISK_CACHE_WARMUP_SLOTS', {
+          type: 'u64',
+          default: '0',
+          text: 'Newest slots that the cache must cover once before `/ready` returns 200. After that, `/ready` returns 200 until the process exits. Zero makes `/ready` always return 200. Cannot exceed `DISK_CACHE_RETAIN_SLOTS`.',
+        }),
       ],
     },
     {

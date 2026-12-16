@@ -295,6 +295,7 @@ pub(crate) async fn run(
             round_slot_limit(cfg.slots_per_query, cfg.max_concurrency),
         );
         if ranges.is_empty() {
+            check_warmup(&cache, window.tip, &attempts);
             if let Err(err) = cache.maybe_evict().await {
                 warn!("disk cache: retention check failed: {err}");
             }
@@ -365,6 +366,7 @@ pub(crate) async fn run(
             }
         }
 
+        check_warmup(&cache, window.tip, &attempts);
         if succeeded {
             if let Err(err) = cache.maybe_evict().await {
                 cache.set_ready(false);
@@ -389,6 +391,23 @@ pub(crate) async fn run(
     crate::metrics::disk_cache_given_up_slots(0);
     cache.set_ready(false);
     info!("disk cache: ClickHouse forwarder stopped");
+}
+
+/// Sets the warm-up latch once every slot of the window that ends at `tip` is covered or given up.
+fn check_warmup(cache: &DiskCache, tip: u64, attempts: &FillAttempts) {
+    let Some(start) = cache.warmup_start(tip) else {
+        return;
+    };
+    if only_given_up(&cache.holes_in(start, tip), attempts) {
+        cache.set_warm(start, tip);
+    }
+}
+
+/// Whether every hole is a given-up slot; a source gap must not hold the node cold.
+fn only_given_up(holes: &[(u64, u64)], attempts: &FillAttempts) -> bool {
+    holes
+        .iter()
+        .all(|&(start, end)| (start..=end).all(|slot| attempts.is_given_up(slot)))
 }
 
 fn round_slot_limit(slots_per_query: u64, max_concurrency: usize) -> u64 {
@@ -849,6 +868,50 @@ mod tests {
         attempts.release_due(t0 + RETRY);
         assert!(!attempts.is_given_up(7));
         assert_eq!(attempts.given_up_count(), 0);
+    }
+
+    fn warmup_cache(coverage: &[(u64, u64)]) -> DiskCache {
+        DiskCache::for_warmup_tests(
+            crate::tests::test_state().clickhouse.clone(),
+            None,
+            coverage,
+            50,
+        )
+    }
+
+    #[test]
+    fn warmup_latches_once_the_newest_window_is_covered() {
+        let attempts = no_attempts();
+        let cache = warmup_cache(&[(60, 100)]);
+        assert!(!cache.warm());
+        check_warmup(&cache, 100, &attempts);
+        assert!(!cache.warm(), "slots 51..=59 are missing");
+
+        let cache = warmup_cache(&[(51, 100)]);
+        check_warmup(&cache, 110, &attempts);
+        assert!(!cache.warm(), "the tip moved past the covered span");
+        check_warmup(&cache, 100, &attempts);
+        assert!(cache.warm());
+
+        check_warmup(&cache, 1_000, &attempts);
+        assert!(
+            cache.warm(),
+            "a later gap at the tip does not clear the latch"
+        );
+        assert_eq!(cache.warmup_start(1_000), None);
+    }
+
+    #[test]
+    fn warmup_counts_given_up_slots_as_covered() {
+        let t0 = Instant::now();
+        let mut attempts = FillAttempts::new(1, RETRY);
+        let cache = warmup_cache(&[(51, 70), (72, 100)]);
+        check_warmup(&cache, 100, &attempts);
+        assert!(!cache.warm());
+
+        assert_eq!(attempts.incomplete(71, t0), Some(GiveUp::First));
+        check_warmup(&cache, 100, &attempts);
+        assert!(cache.warm());
     }
 
     #[test]
