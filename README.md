@@ -393,6 +393,7 @@ rows already present on the target by exact table key instead of failing the run
 - `crates/superbank-rpc` Solana-compatible JSON-RPC server backed by ClickHouse
 - `crates/superbank-solparq` ClickHouse table archiver that writes Parquet bundles locally or to S3-compatible storage
 - `crates/superbank-verify` Proof-of-History validator for the stored data (genesis-to-tip or arbitrary slot/epoch ranges)
+- `crates/superbank-e2e` Blocks verification pack (bin: `blocks-e2e`); it checks from outside that `getBlock` serves complete blocks. See its [README](crates/superbank-e2e/README.md)
 - `ddl/` ClickHouse schemas (transactions, block metadata, optional PoH entries, GSFA/signatures, token owner activity)
 - `tests/k6/` load/validation tests for `superbank-rpc`
 - `scripts/` helper scripts (local runs, analysis, k6 orchestration)
