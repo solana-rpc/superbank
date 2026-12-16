@@ -2897,6 +2897,22 @@ pub(crate) fn clickhouse_timeout_for(operation: &str, target: &'static str) {
     metrics.clickhouse_timeout(operation, target);
 }
 
+/// Timeouts counted for `operation` against `target` outside any request context.
+#[cfg(test)]
+pub(crate) fn clickhouse_timeout_count(operation: &str, target: &'static str) -> u64 {
+    metrics()
+        .clickhouse_timeouts
+        .get_or_create(&OperationTargetLabels {
+            operation: operation.to_string(),
+            target,
+            x_endpoint: None,
+            x_rpc_node: None,
+            x_subscription_id: None,
+            x_account_id: None,
+        })
+        .get()
+}
+
 pub(crate) fn clickhouse_query_cache_classified(operation: &str, eligible: bool) {
     let metrics = metrics();
     metrics.clickhouse_query_cache_classified(operation, eligible);

@@ -12,6 +12,7 @@ mod block_ranges;
 mod cache_refresh;
 #[cfg(feature = "grpc-head-cache")]
 mod get_block_request_shape;
+mod get_block_rewards_size;
 mod get_transaction_inline_hydration;
 mod latest_slot;
 #[cfg(feature = "disk-cache")]

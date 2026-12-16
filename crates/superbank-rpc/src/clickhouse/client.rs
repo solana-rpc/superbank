@@ -50,6 +50,25 @@ const SHARD_TCP_TIMEOUT_RESERVE_MAX_MS: u128 = 5_000;
 const SHARD_TCP_TIMEOUT_RESERVE_DIVISOR: u128 = 4;
 const SHARD_TCP_TIMEOUT_MIN_MS: u128 = 1;
 
+tokio::task_local! {
+    /// Set while [`ClickHouseClient::with_operation_timeout_duration`] runs, so wrappers
+    /// nested on the same task leave counting a read deadline to the outermost one.
+    static OPERATION_TIMEOUT_SCOPE: ();
+}
+
+/// Whether `error` is a ClickHouse read cursor running out its deadline (the driver's
+/// `TimedOut`, wrapped as a database error by the read paths).
+fn is_read_deadline(error: &ProcessingError) -> bool {
+    matches!(
+        error,
+        ProcessingError::Database { source: Some(source), .. }
+            if matches!(
+                source.downcast_ref::<clickhouse::error::Error>(),
+                Some(clickhouse::error::Error::TimedOut)
+            )
+    )
+}
+
 pub(crate) fn shard_tcp_query_timeout_for(query_timeout: Duration) -> Duration {
     let timeout_ms = query_timeout.as_millis();
     if timeout_ms <= SHARD_TCP_TIMEOUT_MIN_MS {
@@ -1352,12 +1371,23 @@ impl ClickHouseClient {
         // is sized to its largest method arm). Keeping `fut` inline lets those sizes compound up
         // the call tree and overflow the (2 MiB) worker/test thread stack; boxing keeps each
         // timeout future pointer-sized in its caller.
-        let fut = Box::pin(async {
+        let outermost = OPERATION_TIMEOUT_SCOPE.try_with(|_| ()).is_err();
+        let fut = Box::pin(OPERATION_TIMEOUT_SCOPE.scope((), async {
             let _backend = self.admit_backend(operation).await?;
             fut.await
-        });
+        }));
         match tokio::time::timeout(timeout, super::read_query::admission::scope(fut)).await {
-            Ok(result) => result,
+            Ok(result) => {
+                // A read cursor shares this deadline and is polled first, so a response
+                // still streaming when the time runs out usually fails inside, as the
+                // driver's `TimedOut`, before the timer above fires. Count it here too.
+                // Only the outermost wrapper on a task counts, so a nested wrapper does
+                // not count the same timeout twice.
+                if outermost && result.as_ref().is_err_and(is_read_deadline) {
+                    crate::metrics::clickhouse_timeout_for(operation, self.read_endpoint.target());
+                }
+                result
+            }
             Err(_) => {
                 crate::metrics::clickhouse_timeout_for(operation, self.read_endpoint.target());
                 Err(ProcessingError::timeout_msg(format!(
@@ -3275,6 +3305,126 @@ mod tests {
 
         result.expect("both HTTP stages should complete");
         assert_eq!(client.http_query_sem.available_permits(), 1);
+    }
+
+    /// A client whose ClickHouse stand-in passes the cancellation preflight, then sends
+    /// one byte of any block metadata or `stall` query response and goes quiet.
+    async fn stalling_client(
+        query_timeout: Duration,
+    ) -> (ClickHouseClient, tokio::task::JoinHandle<()>) {
+        use futures_util::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(|sql: String| async move {
+            if sql.contains("system.processes") {
+                return axum::body::Body::from(b"\x04node\x00".to_vec());
+            }
+            if sql.contains("blocks_metadata") || sql.contains("stall") {
+                let first = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"\x01"))
+                });
+                return axum::body::Body::from_stream(first.chain(futures_util::stream::pending()));
+            }
+            let mut bytes = vec![4];
+            bytes.extend_from_slice(b"node");
+            bytes.extend_from_slice(&1_u64.to_le_bytes());
+            bytes.push(1);
+            axum::body::Body::from(bytes)
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut client = test_client_with_http_limit(query_timeout);
+        client.set_http_client_for_tests(
+            clickhouse::Client::default()
+                .with_url(url)
+                .with_validation(false)
+                .with_compression(clickhouse::Compression::None),
+        );
+        client.initialize_read_cancellation().await.unwrap();
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn read_deadline_inside_nested_operations_is_counted_once() {
+        // The operation budget is far longer than the read endpoint's, so the read
+        // cursor's own deadline ends the stalled response, as it does when the two
+        // budgets are equal and the cursor is polled first.
+        let (client, server) = stalling_client(Duration::from_millis(200)).await;
+        let count = |operation| crate::metrics::clickhouse_timeout_count(operation, "primary");
+        let outer_before = count("read_deadline_outer_test");
+        let inner_before = count("read_deadline_inner_test");
+
+        let result = client
+            .with_operation_timeout_duration(
+                "read_deadline_outer_test",
+                Duration::from_secs(10),
+                async {
+                    client
+                        .with_http_query_timeout_duration(
+                            "read_deadline_inner_test",
+                            Duration::from_secs(10),
+                            async {
+                                let mut cursor = client
+                                    .read_endpoint
+                                    .query(&client.client, "SELECT 'stall'", "read_deadline_test")
+                                    .await?
+                                    .fetch_bytes("RowBinary")
+                                    .map_err(|e| ProcessingError::database(e.to_string(), e))?;
+                                while cursor
+                                    .next()
+                                    .await
+                                    .map_err(|e| ProcessingError::database(e.to_string(), e))?
+                                    .is_some()
+                                {}
+                                Ok(())
+                            },
+                        )
+                        .await
+                },
+            )
+            .await;
+        server.abort();
+
+        let err = result.expect_err("the stalled read must time out");
+        assert!(super::is_read_deadline(&err), "{err}");
+        assert_eq!(count("read_deadline_outer_test") - outer_before, 1);
+        assert_eq!(count("read_deadline_inner_test") - inner_before, 0);
+    }
+
+    #[tokio::test]
+    async fn get_block_metadata_timeout_is_counted_whichever_deadline_fires() {
+        let (client, server) = stalling_client(Duration::from_millis(200)).await;
+        let count =
+            || crate::metrics::clickhouse_timeout_count("get_block_metadata_by_slot", "primary");
+        let before = count();
+
+        let result = client.get_block_metadata_by_slot(271_728_000, true).await;
+        server.abort();
+
+        let err = result.expect_err("the stalled read must time out");
+        assert!(
+            super::is_read_deadline(&err) || matches!(err, ProcessingError::Timeout { .. }),
+            "{err}"
+        );
+        assert_eq!(count() - before, 1);
+    }
+
+    #[test]
+    fn only_driver_timeouts_are_read_deadlines() {
+        let deadline =
+            ProcessingError::database("timeout expired", clickhouse::error::Error::TimedOut);
+        assert!(super::is_read_deadline(&deadline));
+        let network = ProcessingError::database(
+            "bad response",
+            clickhouse::error::Error::BadResponse("x".into()),
+        );
+        assert!(!super::is_read_deadline(&network));
+        assert!(!super::is_read_deadline(&ProcessingError::database_msg(
+            "timeout expired"
+        )));
+        assert!(!super::is_read_deadline(&ProcessingError::timeout_msg(
+            "timed out"
+        )));
     }
 
     #[tokio::test]
