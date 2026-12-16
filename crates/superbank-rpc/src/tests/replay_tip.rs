@@ -113,6 +113,19 @@ impl ReplayRpc {
         }
     }
 
+    /// The head holds the status of `slot`, above the ClickHouse `context`.
+    pub(crate) async fn status_above_context(&self, slot: u64, context: u64) {
+        let signature = Signature::from([slot as u8; 64]).to_string();
+        for commitment in ["processed", "confirmed", "finalized"] {
+            let config = json!({"commitment":commitment});
+            let statuses = self
+                .rpc("getSignatureStatuses", json!([[signature], config]))
+                .await;
+            let expected = json!({"context":{"slot":context},"value":[null]});
+            assert_eq!(statuses["result"], expected, "{commitment} {statuses}");
+        }
+    }
+
     pub(crate) async fn check(&self, commitment: &str, slot: u64, from_head: bool) {
         let before = self.backend.queries().len();
         let config = json!({"commitment":commitment, "minContextSlot":slot});

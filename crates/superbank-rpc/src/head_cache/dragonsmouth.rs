@@ -1811,13 +1811,18 @@ mod tests {
             for level in levels {
                 rpc.check(level, 18, false).await;
             }
+            let chain: Vec<_> = (14..=19).map(|slot| (slot, slot - 1)).collect();
+            assert_eq!(
+                run_events(&cache, second.id, with_heights(blocks(&chain))).await,
+                PumpEnd::StreamEnded
+            );
+            rpc.status_above_context(19, 18).await;
             rpc.advance(22);
             for level in levels {
                 rpc.check(level, 22, false).await;
             }
-            let chain: Vec<_> = (14..=20).map(|slot| (slot, slot - 1)).collect();
             assert_eq!(
-                run_events(&cache, second.id, with_heights(blocks(&chain))).await,
+                run_events(&cache, second.id, with_heights(blocks(&[(20, 19)]))).await,
                 PumpEnd::StreamEnded
             );
             assert!(!cache.coverage.read().unwrap().usable(Instant::now()));
@@ -1851,6 +1856,29 @@ mod tests {
             for level in levels {
                 rpc.check(level, 22, true).await;
             }
+        }
+
+        #[tokio::test]
+        async fn an_anchor_rooted_after_its_finalized_child_keeps_the_held_slots() {
+            let (cache, second) = held_cache(8).await;
+            assert_eq!(cache.plan_replay(second.id, Some(14)), Some(12));
+            cache.mark_subscribed(second.id, true);
+            // The block machine finalizes 13 first and roots the anchor through it.
+            let anchor = without(
+                block_with_transaction(12, 11, 12),
+                &[SlotStatus::SlotConfirmed, SlotStatus::SlotFinalized],
+            );
+            let replay = anchor
+                .into_iter()
+                .chain(block_with_transaction(13, 12, 13))
+                .map(Ok)
+                .collect();
+            assert_eq!(
+                run_events(&cache, second.id, replay).await,
+                PumpEnd::StreamEnded
+            );
+            assert!(holds_rows(&cache, 10) && holds_rows(&cache, 11));
+            assert_eq!(covered(&cache, 10), [10, 11, 12, 13]);
         }
 
         #[tokio::test]

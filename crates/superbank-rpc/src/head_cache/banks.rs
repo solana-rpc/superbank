@@ -376,9 +376,12 @@ impl HeadCache {
                 Some(link) if link == anchor => Some(resume::RESUMED),
                 Some(_) => Some(resume::CONFLICT),
                 None if proof.bypasses(anchor) => Some(resume::CONFLICT),
+                // The block machine roots a delivered anchor after its finalized descendant.
                 None if proof.finalized_tip().is_some_and(|tip| {
                     tip > anchor.slot.saturating_add(max)
-                        || (tip > anchor.slot && proof.finalized_link(tip).is_some())
+                        || (tip > anchor.slot
+                            && proof.finalized_link(tip).is_some()
+                            && !proof.has_node(anchor.slot))
                 }) =>
                 {
                     Some(resume::GAP)
