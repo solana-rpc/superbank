@@ -9,6 +9,10 @@
 # primary fallback (capped at DISK_CACHE_QUERY_TIMEOUT_MS).
 # DISK_CACHE_GET_TX_UNKNOWN_TIMEOUT_MS=150 replaces it while the signature index is
 # being rebuilt (more than 4 unknown partitions, e.g. after a restart).
+# GET_TRANSACTION_HISTORY_CACHE_ENTRIES=0 (off) sizes the getTransaction absence cache:
+# a null primary answer skips the primary on repeat while the head and disk caches
+# prove it still stands. GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES=67108864 and
+# GET_TRANSACTION_HISTORY_CACHE_TTL_SECS=300 also bound it.
 #
 # The AG_GENESIS_CERT_RPC_* certificate source settings are CLI/env only.
 # See crates/superbank-rpc/README.md.

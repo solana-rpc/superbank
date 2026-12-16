@@ -31,7 +31,7 @@ fn link(slot: u64) -> Link {
 }
 
 /// Extend the head's verified finalized chain to `tip` and refresh its tip age.
-fn advance_head(head: &HeadCache, from: u64, tip: u64) {
+pub(super) fn advance_head(head: &HeadCache, from: u64, tip: u64) {
     let mut proof = head.coverage.write().unwrap();
     for slot in from..=tip {
         proof.metadata(link(slot));
@@ -53,7 +53,7 @@ fn detailed(lookups: &DiskStatusLookups) -> Vec<Option<u64>> {
 }
 
 /// Hold every local query permit so a local read that must query waits out its deadline.
-async fn hold_local_queries(cache: &DiskCache) -> tokio::sync::SemaphorePermit<'_> {
+pub(super) async fn hold_local_queries(cache: &DiskCache) -> tokio::sync::SemaphorePermit<'_> {
     let sem = &cache.inner.local.http_query_sem;
     sem.acquire_many(sem.available_permits() as u32)
         .await
