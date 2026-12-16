@@ -629,16 +629,9 @@ metadata, conflicting forks, and concurrent invalidation leave coverage unknown.
 primary is queried only for remaining gaps; a failed gap query returns internal error
 (`-32603`), never a partial successful list. The index can answer without a local disk query.
 
-When head cache is enabled, an omitted `endSlot` uses only its commitment-specific tip.
-There is **no primary ClickHouse latest-slot fallback**. Tip trust requires a connected
-subscription, a verified parent edge (or the genesis root), and advancement at the requested commitment within
-one second (inclusive), measured with a monotonic clock. Duplicate or older updates and
-heartbeats do not renew freshness. Finalized progress can satisfy confirmed requests;
-processed progress cannot keep confirmed or finalized tips fresh. A reconnect clears
-proof state and requires new evidence (see "Head cache resume" for the finalized slots that
-`HEAD_CACHE_RESUME` keeps). An uninitialized, disconnected, stale, or
-unverifiable newest tip returns `-32603`; the server never selects an older complete tip.
-This measures observed progress, not upstream distance from the network tip.
+With the head cache enabled, an omitted `endSlot` uses the trusted tip at the requested commitment. During resume, ClickHouse supplies this bound while replay is behind. An explicit range can still use verified history. The server leaves its end unchanged until the head catches up.
+
+A trusted tip requires a connected subscription, a verified parent edge (or the genesis root) and progress at the requested commitment within one second. The cache measures this interval with a monotonic clock. Duplicate or older updates and heartbeats do not renew freshness. Finalized progress can satisfy confirmed requests. Processed progress cannot keep confirmed or finalized tips fresh. A reconnect clears proof state and requires new evidence. Outside the resume fallback, an uninitialized, disconnected, stale or unverifiable newest tip returns `-32603` for an omitted end.
 
 Explicit-end requests do not require fresh latest-slot discovery. When the head tip at the
 requested commitment is trusted (the same rules as above), an explicit `endSlot` (and the
@@ -1528,7 +1521,7 @@ Request-scoped metric families:
 - `superbank_rpc_response_bytes{method}` (histogram): uncompressed response body size in bytes, from `Content-Length` or the exact body size. Buckets are 1 KiB to 64 MiB in powers of 4 (`le` 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864).
 - Both envelope families carry only `method`, with no request-header labels: a supported method name, `unknown` for any other method string, `batch` for an array envelope, and `invalid` for a parse error or a request without a string `method`.
 - `rpc_admission_wait_seconds`, `rpc_inflight`, `rpc_backend_admission_total`, `rpc_backend_admission_wait_seconds` and the `get_block_queue_*` families carry no request-header labels; see "Request admission".
-- `rpc_response_time_seconds`, `rpc_clickhouse_duration_seconds`, `rpc_envelope_seconds`, `disk_cache_key_seconds`, `head_cache_write_lock_hold_seconds`, `head_cache_freeze_prepare_seconds`, `head_cache_worker_wait_seconds`, `head_cache_commitment_wait_seconds`, `rpc_admission_wait_seconds`, `rpc_backend_admission_wait_seconds` and `hydration_permit_wait_seconds` use `le` 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1, 2.5, 5, 10 s. Only these eleven families use that set. `head_cache_reconnect_usable_seconds` uses `le` 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15, 30, 60, 120, 300, 600 s. `clickhouse_read_disconnect_probe_seconds`, `rpc_response_overhead_seconds`, `rpc_blocks_range_seconds`, `get_block_phase_seconds`, `rpc_signature_status_admission_seconds`, `disk_cache_write_latency_seconds`, `block_index_lookup_seconds` and `get_block_prebuild_event_age_seconds` keep the 13 `le` values without 0.15, 0.2, 0.3, 0.4 and 0.75. Histograms of counts and sizes have their own buckets.
+- `rpc_response_time_seconds`, `rpc_clickhouse_duration_seconds`, `rpc_envelope_seconds`, `disk_cache_key_seconds`, `head_cache_write_lock_hold_seconds`, `head_cache_freeze_prepare_seconds`, `head_cache_worker_wait_seconds`, `head_cache_commitment_wait_seconds`, `rpc_admission_wait_seconds`, `rpc_backend_admission_wait_seconds` and `hydration_permit_wait_seconds` use `le` 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1, 2.5, 5, 10 s. Only these eleven families use that set. `head_cache_reconnect_anchor_seconds` and `head_cache_reconnect_usable_seconds` use `le` 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 15, 30, 60, 120, 300, 600 s. `clickhouse_read_disconnect_probe_seconds`, `rpc_response_overhead_seconds`, `rpc_blocks_range_seconds`, `get_block_phase_seconds`, `rpc_signature_status_admission_seconds`, `disk_cache_write_latency_seconds`, `block_index_lookup_seconds` and `get_block_prebuild_event_age_seconds` keep the 13 `le` values without 0.15, 0.2, 0.3, 0.4 and 0.75. Histograms of counts and sizes have their own buckets.
 
 `getBlock` response-cache metrics:
 
@@ -1626,7 +1619,8 @@ Head cache bank metrics, emitted only with `--features grpc-head-cache`:
 - `superbank_head_cache_commitment_wait_seconds{outcome}` (histogram): how long each `won`, `timeout` or `gone` wait lasted.
 - `superbank_head_cache_resume_outcomes_total{outcome}`: the outcome of each reconnect (see "Head cache resume"). `outcome` is `resumed`, `gap`, `conflict`, `replay_error` or `disabled` (`HEAD_CACHE_RESUME` is off).
 - `superbank_head_cache_resume_slots_total{kind}`: finalized slots kept across a reconnect. `kind` is `kept` (readable again after the proof) or `dropped` (removed by a gap, a conflict, a replay error or retention).
-- `superbank_head_cache_reconnect_usable_seconds{outcome}` (histogram): time from the subscribe of a reconnect to usable coverage, by the outcome of that reconnect. Usable coverage is a trusted finalized tip, as `getBlocks` requires: a connected subscription, a tip that advanced within one second and a verified parent edge. A session that ends first records no sample.
+- `superbank_head_cache_reconnect_anchor_seconds` measures the time from resubscription until the cache verifies the finalized anchor. Only a matching anchor records a sample.
+- `superbank_head_cache_reconnect_usable_seconds{outcome}` measures the time from resubscription until the cache has a trusted finalized tip and meets the slot and height bounds for all commitments. This includes clean rebuilds. A session that ends first records no sample.
 
 Recent `getBlock` store metrics, emitted only with `--features grpc-head-cache` (see "Recent `getBlock` store"):
 
@@ -1709,6 +1703,9 @@ The client's `subscribe_with_reconnect`/`DiscardBanks` API is not integrated. Pr
 - No read sees the kept rows yet. The head read paths skip them, the recent `getBlock` store cannot reach them, and the coverage proof does not contain them.
 - Before the next subscribe, the cache reads the producer's processed slot with `GetSlot`. If that call fails, or the slot is more than `HEAD_CACHE_RESUME_MAX_REPLAY_SLOTS` (default `256`) above the anchor, the cache removes the kept rows. Otherwise it subscribes with `from_slot` set to the anchor. The producer then replays its stored slots from the anchor and continues live.
 - The new subscription checks each replayed bank as it checks a live one. When it publishes the anchor as finalized with the same blockhash, parent slot and parent blockhash, the kept rows become readable. The coverage proof then continues from the anchor down through the kept links. Kept slots below the retention window are removed.
-- The cache removes the kept rows and continues as a clean rebuild on a `conflict`, a `gap` or a `replay_error`. A `conflict` is another finalized block at the anchor slot, or a finalized block above the anchor whose parent is below the anchor or has another hash. A `gap` is a producer slot more than the bound above the anchor, or a finalized tip more than the bound above the anchor before the proof. A reconnect with no kept slots also counts as a `gap`. A `replay_error` is a failed `GetSlot`, or a stream that ends before the proof, for example when the producer rejects `from_slot` because the slot is outside its replay window or replay is off. A connect that fails before the subscribe keeps the rows for the next attempt.
+- RPCs that need a current tip use ClickHouse during replay. Each commitment switches back independently when the head publishes a block at or above the producer's processed slot from `GetSlot`. Its slot and height must also reach the highest values ClickHouse served for that commitment. A processed update alone cannot advance the confirmed or finalized tip.
+- If the producer reports slot 20 and ClickHouse advances from 18 to 22 during replay, a head at 20 still uses ClickHouse for those reads. A verified block below the anchor can already serve `getBlock`, including a hit in the recent store.
+- The cache drops unverified rows and rebuilds on a `conflict`, a `gap` or a `replay_error`. A conflicting anchor or a finalized child that excludes it counts as a `conflict`. A missing retained chain, a replay beyond the bound or a stream that finalizes past the anchor without publishing it counts as a `gap`. A failed `GetSlot`, a rejected replay request or a stream that ends before verification counts as a `replay_error`. A connection failure before the replay request keeps the rows for the next attempt.
+- Set `HEAD_CACHE_RETAIN_SLOTS` large enough to hold the anchor and at least one finalized parent behind the processed tip. A window that only covers the finality lag leaves no history to resume.
 - Bank IDs are local to one producer node, so the check uses blockhashes only. The producer must support `from_slot` and keep enough stored slots: the Yellowstone gRPC plugin option `replay_stored_slots` must exceed the replay.
 

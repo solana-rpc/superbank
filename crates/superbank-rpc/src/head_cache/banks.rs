@@ -318,10 +318,18 @@ impl HeadCache {
             return None;
         }
         let anchor = state.held.as_ref()?.anchor.slot;
+        self.coverage
+            .write()
+            .expect("head coverage lock")
+            .begin_replay(current.unwrap_or(0));
         let outcome = match current {
             None => resume::REPLAY_ERROR,
             Some(current) if current.saturating_sub(anchor) > max => resume::GAP,
-            Some(_) => return Some(anchor),
+            Some(_) => {
+                // A rejected subscribe can fail before mark_subscribed runs.
+                state.held.as_mut().expect("held slots").replayed = true;
+                return Some(anchor);
+            }
         };
         let held = state.held.take().expect("held slots");
         self.drop_held(&mut state, held, outcome);
@@ -329,15 +337,9 @@ impl HeadCache {
     }
 
     /// Records the subscribe of `session`. A reconnect starts the usable-coverage timer.
-    pub(super) fn mark_subscribed(&self, session: u64, replayed: bool, reconnect: bool) {
+    pub(super) fn mark_subscribed(&self, session: u64, reconnect: bool) {
         let mut state = self.write_banks(BankOp::Resume);
-        if state.session != session {
-            return;
-        }
-        if let Some(held) = state.held.as_mut() {
-            held.replayed |= replayed;
-        }
-        if !reconnect {
+        if state.session != session || !reconnect {
             return;
         }
         state.subscribed = Some(Instant::now());
@@ -357,6 +359,7 @@ impl HeadCache {
 
     /// Removes the held rows, with an event that also drops older store entries.
     fn drop_held(&self, state: &mut BankState, held: Held, outcome: &'static str) {
+        state.resume_floor = 0;
         for link in &held.links {
             self.remove_slot_rows(link.slot, HeadBankEventKind::Evicted);
         }
@@ -373,9 +376,10 @@ impl HeadCache {
                 Some(link) if link == anchor => Some(resume::RESUMED),
                 Some(_) => Some(resume::CONFLICT),
                 None if proof.bypasses(anchor) => Some(resume::CONFLICT),
-                None if proof
-                    .finalized_tip()
-                    .is_some_and(|tip| tip > anchor.slot.saturating_add(max)) =>
+                None if proof.finalized_tip().is_some_and(|tip| {
+                    tip > anchor.slot.saturating_add(max)
+                        || (tip > anchor.slot && proof.finalized_link(tip).is_some())
+                }) =>
                 {
                     Some(resume::GAP)
                 }
@@ -429,6 +433,9 @@ impl HeadCache {
             self.remove_slot_rows(link.slot, HeadBankEventKind::Evicted);
         }
         crate::metrics::head_cache_resume_slots(kept, held.links.len() - kept);
+        if let Some(subscribed) = state.subscribed {
+            crate::metrics::head_cache_reconnect_anchor(subscribed.elapsed().as_secs_f64());
+        }
         self.decide(state, resume::RESUMED);
     }
 
@@ -725,12 +732,15 @@ impl HeadCache {
         #[cfg(test)]
         self.pause_at(super::PausePoint::RowsInserted);
         let mut proof = self.coverage.write().expect("head coverage lock");
-        proof.select_bank(Link {
-            slot: metadata.slot,
-            hash: metadata.blockhash,
-            parent: metadata.parent_slot,
-            parent_hash: metadata.parent_blockhash,
-        });
+        proof.select_bank(
+            Link {
+                slot: metadata.slot,
+                hash: metadata.blockhash,
+                parent: metadata.parent_slot,
+                parent_hash: metadata.parent_blockhash,
+            },
+            metadata.block_height,
+        );
         proof.publish(key.0, commitment);
         if let Some(observed_at) = bank.observed_at {
             proof.observe(key.0, commitment, observed_at);

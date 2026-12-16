@@ -59,6 +59,8 @@ pub(super) struct BlockRange {
     pub(super) end: u64,
     head: SlotCoverage,
     authoritative_head_tip: bool,
+    #[cfg(feature = "grpc-head-cache")]
+    commitment: solana_commitment_config::CommitmentLevel,
 }
 
 pub(super) async fn resolve_range(
@@ -73,26 +75,33 @@ pub(super) async fn resolve_range(
     #[cfg(feature = "grpc-head-cache")]
     if let Some(cache) = state.head_cache.as_ref() {
         route.head_cache_read();
-        let authoritative_head_tip = end.is_none();
-        let (end, head, clamped) = {
+        let snapshot = {
             let coverage = cache.coverage.read().expect("head coverage lock");
             let now = Instant::now();
             match end {
-                None => {
-                    let (end, head) = coverage.snapshot(start, None, commitment.commitment, now)?;
-                    (end, head, false)
-                }
-                // Slots above a trusted tip are not at the requested commitment yet; do not
-                // ask the primary to prove their absence (Agave clamps to its bank slot).
+                None if coverage.needs_fallback(commitment.commitment) => None,
                 Some(end) if cache.clamps_explicit_end() => {
-                    coverage.snapshot_clamped(start, end, commitment.commitment, now)
+                    Some(coverage.snapshot_clamped(start, end, commitment.commitment, now))
                 }
-                // GET_BLOCKS_CLAMP_TO_HEAD_TIP=false: the requested end, as before the clamp.
-                Some(end) => {
-                    let (end, head) =
-                        coverage.snapshot(start, Some(end), commitment.commitment, now)?;
-                    (end, head, false)
+                _ => {
+                    let (end, head) = coverage.snapshot(start, end, commitment.commitment, now)?;
+                    Some((end, head, false))
                 }
+            }
+        };
+        let authoritative_head_tip = end.is_none() && snapshot.is_some();
+        let (end, head, clamped) = match snapshot {
+            Some(snapshot) => snapshot,
+            None => {
+                // Read the fallback without the coverage lock. Only use the head for history.
+                let end = latest_from_primary(state, route, timings, observation).await?;
+                cache.note_fallback(commitment.commitment, end, None);
+                let (_, head) = cache
+                    .coverage
+                    .read()
+                    .expect("head coverage lock")
+                    .snapshot(start, Some(end), commitment.commitment, Instant::now())?;
+                (end, head, false)
             }
         };
         if clamped {
@@ -113,6 +122,7 @@ pub(super) async fn resolve_range(
             end,
             head,
             authoritative_head_tip,
+            commitment: commitment.commitment,
         });
     }
     let _ = commitment;
@@ -125,6 +135,8 @@ pub(super) async fn resolve_range(
         end,
         head: SlotCoverage::default(),
         authoritative_head_tip: false,
+        #[cfg(feature = "grpc-head-cache")]
+        commitment: commitment.commitment,
     })
 }
 
@@ -255,6 +267,10 @@ pub(super) async fn get_block_slots_response_for_range(
         let started = Instant::now();
         match state.clickhouse.get_block_slots_by_range(start, end).await {
             Ok((rows, query_timings)) => {
+                #[cfg(feature = "grpc-head-cache")]
+                if let (Some(cache), Some(&slot)) = (&state.head_cache, rows.last()) {
+                    cache.note_fallback(range.commitment, slot, None);
+                }
                 slots = merge_sorted_block_slots(slots, rows);
                 timings.add(query_timings);
             }

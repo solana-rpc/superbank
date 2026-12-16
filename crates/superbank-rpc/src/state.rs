@@ -121,11 +121,26 @@ impl AppState {
         }
 
         let slot = self
+            .clickhouse_context_slot(operation, min_commitment)
+            .await?;
+        Ok((slot, LatestSlotSource::ClickHouse))
+    }
+
+    pub(crate) async fn clickhouse_context_slot(
+        &self,
+        operation: &'static str,
+        commitment: CommitmentLevel,
+    ) -> Result<u64, ProcessingError> {
+        let slot = self
             .latest_slot_cache
             .get_or_refresh(&self.clickhouse)
             .await?;
-        metrics::slot_source(operation, "clickhouse", commitment_label(min_commitment));
-        Ok((slot, LatestSlotSource::ClickHouse))
+        #[cfg(feature = "grpc-head-cache")]
+        if let Some(cache) = &self.head_cache {
+            cache.note_fallback(commitment, slot, None);
+        }
+        metrics::slot_source(operation, "clickhouse", commitment_label(commitment));
+        Ok(slot)
     }
 }
 

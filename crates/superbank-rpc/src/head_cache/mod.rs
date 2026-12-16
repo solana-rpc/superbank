@@ -493,6 +493,35 @@ impl HeadCache {
         self.latest_slot.load(Ordering::Relaxed)
     }
 
+    /// Retention uses the raw high water mark even when replay cannot serve tip reads.
+    pub(crate) fn processed_tip(&self) -> u64 {
+        if self.resume_max_replay.is_none() {
+            return self.latest_slot();
+        }
+        self.latest_slot_at_least(CommitmentLevel::Processed)
+    }
+
+    pub(crate) fn note_fallback(
+        &self,
+        commitment: CommitmentLevel,
+        slot: u64,
+        height: Option<u64>,
+    ) {
+        if self.resume_max_replay.is_some() {
+            self.coverage
+                .write()
+                .expect("head coverage lock")
+                .note_fallback(commitment, slot, height);
+        }
+    }
+
+    fn current_block(&self, commitment: CommitmentLevel) -> Option<(coverage::Link, Option<u64>)> {
+        self.coverage
+            .read()
+            .expect("head coverage lock")
+            .current_block(commitment)
+    }
+
     #[cfg(test)]
     pub(crate) fn note_block_height(&self, slot: u64, block_height: u64) {
         self.slot_block_height.insert(slot, block_height);
@@ -547,18 +576,21 @@ impl HeadCache {
     pub(crate) fn latest_block_height_at_least(
         &self,
         min_commitment: CommitmentLevel,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let view = self.banks.read().expect("head bank lock");
-        let mut latest: Option<u64> = None;
+        if self.resume_max_replay.is_some() {
+            let (link, height) = self.current_block(min_commitment)?;
+            return Some((link.slot, height?));
+        }
+        let mut latest: Option<(u64, u64)> = None;
         for entry in self.slot_block_height.iter() {
             let slot = *entry.key();
             if view.hides(slot) || !commitment_meets(self.slot_commitment(slot), min_commitment) {
                 continue;
             }
-            let height = *entry.value();
-            latest = Some(latest.map_or(height, |prev| prev.max(height)));
+            latest = latest.max(Some((*entry.value(), slot)));
         }
-        latest
+        latest.map(|(height, slot)| (slot, height))
     }
 
     pub(crate) fn latest_blockhash_info_at_least(
@@ -566,6 +598,10 @@ impl HeadCache {
         min_commitment: CommitmentLevel,
     ) -> Option<(u64, [u8; 32], u64)> {
         let view = self.banks.read().expect("head bank lock");
+        if self.resume_max_replay.is_some() {
+            let (link, height) = self.current_block(min_commitment)?;
+            return Some((link.slot, link.hash, height?));
+        }
         let latest_slot = self.latest_slot();
         if latest_slot != 0
             && !view.hides(latest_slot)
@@ -600,12 +636,13 @@ impl HeadCache {
         &self,
         blockhash: [u8; 32],
         min_block_height: u64,
+        context_slot: u64,
         min_commitment: CommitmentLevel,
     ) -> Option<bool> {
         let view = self.banks.read().expect("head bank lock");
         let mut found_at_commitment = false;
         for entry in self.slot_blockhash.iter() {
-            if *entry.value() != blockhash {
+            if *entry.key() > context_slot || *entry.value() != blockhash {
                 continue;
             }
             let slot = *entry.key();
@@ -641,6 +678,11 @@ impl HeadCache {
 
     pub(crate) fn latest_slot_at_least(&self, min_commitment: CommitmentLevel) -> u64 {
         let view = self.banks.read().expect("head bank lock");
+        if self.resume_max_replay.is_some() {
+            return self
+                .current_block(min_commitment)
+                .map_or(0, |(link, _)| link.slot);
+        }
         if min_commitment == CommitmentLevel::Processed {
             return self.latest_slot();
         }
@@ -662,17 +704,22 @@ impl HeadCache {
         clickhouse_slot: u64,
     ) -> Option<TransactionCountOverlay> {
         let view = self.banks.read().expect("head bank lock");
-        let mut candidate_tips = self
-            .slot_block_metadata
-            .iter()
-            .filter_map(|entry| {
-                let slot = *entry.key();
-                (!view.hides(slot) && commitment_meets(self.slot_commitment(slot), min_commitment))
+        let candidate_tips = if self.resume_max_replay.is_some() {
+            vec![self.current_block(min_commitment)?.0.slot]
+        } else {
+            let mut slots = self
+                .slot_block_metadata
+                .iter()
+                .filter_map(|entry| {
+                    let slot = *entry.key();
+                    (!view.hides(slot)
+                        && commitment_meets(self.slot_commitment(slot), min_commitment))
                     .then_some(slot)
-            })
-            .collect::<Vec<_>>();
-        candidate_tips.sort_unstable_by(|lhs, rhs| rhs.cmp(lhs));
-        candidate_tips.dedup();
+                })
+                .collect::<Vec<_>>();
+            slots.sort_unstable_by(|lhs, rhs| rhs.cmp(lhs));
+            slots
+        };
 
         for tip in candidate_tips {
             let mut current_slot = tip;
@@ -952,6 +999,23 @@ impl HeadCache {
         min_commitment: CommitmentLevel,
     ) -> Vec<Arc<HeadTxMeta>> {
         let view = self.banks.read().expect("head bank lock");
+        if self.resume_max_replay.is_some() && self.current_block(min_commitment).is_none() {
+            // Only a cursor inside the verified history can bound a complete page during replay.
+            let end = match before {
+                Some(SlotBoundary::Position(pos)) => pos.slot,
+                Some(SlotBoundary::Slot(slot)) => slot.saturating_sub(1),
+                None => return Vec::new(),
+            };
+            let proof = self.coverage.read().expect("head coverage lock");
+            let Ok((_, history)) =
+                proof.snapshot(end, Some(end), CommitmentLevel::Finalized, Instant::now())
+            else {
+                return Vec::new();
+            };
+            if history.intervals.is_empty() {
+                return Vec::new();
+            }
+        }
         let Some(keys) = self.sigs_by_address.get(address) else {
             return Vec::new();
         };

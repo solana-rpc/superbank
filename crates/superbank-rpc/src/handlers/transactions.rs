@@ -864,7 +864,7 @@ fn slot_age_tip(state: &AppState) -> Result<u64, &'static str> {
     #[cfg(feature = "grpc-head-cache")]
     let head_tip = state.head_cache.as_ref().map_or(0, |cache| {
         match cache.latest_slot_at_least(CommitmentLevel::Finalized) {
-            0 => cache.latest_slot(),
+            0 => cache.processed_tip(),
             finalized => finalized,
         }
     });
