@@ -708,7 +708,7 @@ pub(crate) async fn handle_get_transaction(
     // Disk results are finalized. Only a successful lookup with matching coverage
     // can prove absence at a pinned slot; unavailable reads must reach the primary.
     #[cfg(feature = "disk-cache")]
-    if let Some(disk) = state.disk_cache() {
+    if let Some(disk) = state.key_disk_cache() {
         route.disk_cache_read();
         let disk_result = disk.get_tx(signature, requested_slot).await;
         if let crate::disk_cache::DiskTransactionResult::Found(record) = disk_result {
@@ -909,7 +909,7 @@ pub(crate) async fn handle_get_transactions_for_address(
     let mut route = RouteMetric::for_state("getTransactionsForAddress", state.as_ref());
     #[cfg(feature = "disk-cache")]
     let disk_request = state
-        .disk_cache()
+        .key_disk_cache()
         .map(|disk| (disk, disk.address_request_deadline()));
 
     let Some(mut params) = params.filter(|v| !v.is_empty()) else {

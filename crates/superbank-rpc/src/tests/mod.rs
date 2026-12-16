@@ -8221,6 +8221,7 @@ async fn get_block_clickhouse_partial_payload_repair() {
                             eviction_safe_hits: true,
                             status_span_query: true,
                             compact_transactions_parts: false,
+                            key_tables: true,
                             gsfa_race_primary: true,
                             get_tx_unknown_timeout: Duration::from_secs(10),
                             address_query_timeout: Duration::from_millis(100),

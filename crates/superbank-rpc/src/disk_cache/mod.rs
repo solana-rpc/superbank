@@ -99,6 +99,8 @@ pub(crate) struct DiskCacheConfig {
     pub(crate) status_span_query: bool,
     /// Compact `transactions` part layout (`DISK_CACHE_COMPACT_TRANSACTIONS_PARTS`).
     pub(crate) compact_transactions_parts: bool,
+    /// Signature and address tables (`DISK_CACHE_TABLES=all`). Off, only block tables fill.
+    pub(crate) key_tables: bool,
     /// Race the local getSignaturesForAddress page against the primary (`GSFA_RACE_PRIMARY`).
     pub(crate) gsfa_race_primary: bool,
     /// Local getTransaction budget while the signature index has many unknown-membership
@@ -124,6 +126,7 @@ impl DiskCacheConfig {
             memory_retain_slots: self.memory_retain_slots,
             memory_max_bytes: self.memory_max_bytes,
             compact_transactions_parts: self.compact_transactions_parts,
+            key_tables: self.key_tables,
         }
     }
 }
@@ -384,6 +387,7 @@ impl DiskCache {
             .with_startup_table_check(ClickHouseStartupTableCheck::Exists),
         );
         local.use_table_names(table_names);
+        local.startup_key_tables = cfg.key_tables;
         // Serving reads are bounded server-side (see `releasing_on_abandon`); holding their
         // few permits until an abandoned read is verified gone starved live requests.
         local.read_endpoint = local
@@ -459,6 +463,11 @@ impl DiskCache {
     /// `GSFA_RACE_PRIMARY`: race the local getSignaturesForAddress page against the primary.
     pub(crate) fn gsfa_race_primary(&self) -> bool {
         self.inner.cfg.gsfa_race_primary
+    }
+
+    /// False with `DISK_CACHE_TABLES=blocks`: signature and address reads go to the primary.
+    pub(crate) fn serves_key_reads(&self) -> bool {
+        self.inner.cfg.key_tables
     }
 
     pub(crate) fn required(&self) -> bool {

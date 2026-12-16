@@ -1015,6 +1015,7 @@ async fn start_disk_cache(
         eviction_safe_hits: args.disk_cache_eviction_safe_hits,
         status_span_query: args.disk_cache_status_span_query,
         compact_transactions_parts: args.disk_cache_compact_transactions_parts,
+        key_tables: args.disk_cache_tables == crate::config::DiskCacheTables::All,
         gsfa_race_primary: args.gsfa_race_primary,
         get_tx_unknown_timeout: Duration::from_millis(args.disk_cache_get_tx_unknown_timeout_ms),
         address_query_timeout: Duration::from_millis(args.disk_cache_address_query_timeout_ms),
@@ -1052,6 +1053,7 @@ async fn start_disk_cache(
         eviction_safe_hits = disk_cfg.eviction_safe_hits,
         status_span_query = disk_cfg.status_span_query,
         compact_transactions_parts = disk_cfg.compact_transactions_parts,
+        key_tables = disk_cfg.key_tables,
         gsfa_race_primary = disk_cfg.gsfa_race_primary,
         "disk cache: starting"
     );

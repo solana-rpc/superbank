@@ -35,6 +35,15 @@ pub enum ClickHouseScope {
     ShardDirect,
 }
 
+#[cfg(feature = "disk-cache")]
+#[derive(Debug, Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
+pub enum DiskCacheTables {
+    /// Every table, so the cache serves block, signature and address reads.
+    All,
+    /// Only `transactions` and `blocks_metadata`. Signature and address reads use the primary.
+    Blocks,
+}
+
 #[cfg(feature = "pyroscope")]
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 pub enum PyroscopeReportEncoding {
@@ -1034,6 +1043,12 @@ pub struct RpcConfig {
     /// Interval for checking the source schema fingerprint.
     #[arg(long, env = "DISK_CACHE_SCHEMA_CHECK_INTERVAL_SECS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) disk_cache_schema_check_interval_secs: u64,
+
+    #[cfg(feature = "disk-cache")]
+    /// Tables the cache fills. `blocks` serves getBlock and block-range reads at about
+    /// half the disk; a change rebuilds the cache.
+    #[arg(long, env = "DISK_CACHE_TABLES", value_enum, default_value_t = DiskCacheTables::All)]
+    pub(crate) disk_cache_tables: DiskCacheTables,
 
     #[cfg(feature = "disk-cache")]
     /// Query-facing tables allowed to use ClickHouse Memory. Version 1 accepts
@@ -2232,6 +2247,7 @@ mod disk_cache_config_tests {
         assert!(cfg.disk_cache_eviction_safe_hits);
         assert!(cfg.disk_cache_status_span_query);
         assert!(!cfg.disk_cache_compact_transactions_parts);
+        assert_eq!(cfg.disk_cache_tables, super::DiskCacheTables::All);
         assert!(cfg.gsfa_race_primary);
         assert_eq!(cfg.disk_cache_get_tx_unknown_timeout_ms, 150);
         assert_eq!(cfg.disk_cache_address_query_timeout_ms, 100);
@@ -2286,6 +2302,8 @@ mod disk_cache_config_tests {
             "12",
             "--disk-cache-given-up-retry-secs",
             "0",
+            "--disk-cache-tables",
+            "blocks",
         ]);
 
         assert!(cfg.disk_cache_enabled);
@@ -2305,6 +2323,7 @@ mod disk_cache_config_tests {
         assert_eq!(cfg.disk_cache_backfill_max_slots_per_sec, 200);
         assert_eq!(cfg.disk_cache_backfill_concurrency, 12);
         assert_eq!(cfg.disk_cache_given_up_retry_secs, 0);
+        assert_eq!(cfg.disk_cache_tables, super::DiskCacheTables::Blocks);
     }
 
     #[test]
