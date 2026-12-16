@@ -411,6 +411,8 @@ fn check_warmup(cache: &DiskCache, tip: u64, attempts: &FillAttempts) {
     let Some(start) = cache.warmup_start(tip) else {
         return;
     };
+    // The backfill never fills below its floor, so the window cannot wait for those slots.
+    let start = cache.backfill_floor(start.max(cache.window_floor(tip)));
     if only_given_up(&cache.holes_in(start, tip), attempts) {
         cache.set_warm(start, tip);
     }
@@ -886,12 +888,8 @@ mod tests {
     }
 
     fn warmup_cache(coverage: &[(u64, u64)]) -> DiskCache {
-        DiskCache::for_warmup_tests(
-            crate::tests::test_state().clickhouse.clone(),
-            None,
-            coverage,
-            50,
-        )
+        // Startup rejects a warm-up window wider than retention, so keep 1,000 slots.
+        warmup_cache_with_window(coverage, None, 50)
     }
 
     #[test]
@@ -1071,6 +1069,54 @@ mod tests {
             ]
         );
         assert_eq!(windowed_cache(None).window_floor(200), 0);
+    }
+
+    /// A warm-up cache with 1,000 slots of retention and an optional Memory window.
+    fn warmup_cache_with_window(
+        coverage: &[(u64, u64)],
+        memory_retain_slots: Option<u64>,
+        warmup_slots: u64,
+    ) -> DiskCache {
+        let local = crate::tests::test_state().clickhouse.clone();
+        let mut cache = DiskCache::for_warmup_tests(local, None, coverage, warmup_slots);
+        let cfg = &mut Arc::get_mut(&mut cache.inner).expect("unshared cache").cfg;
+        cfg.retain_slots = 1_000;
+        cfg.memory_blocks_metadata = memory_retain_slots.is_some();
+        cfg.memory_retain_slots = memory_retain_slots;
+        cache
+    }
+
+    #[tokio::test]
+    async fn warmup_latches_when_the_byte_floor_cuts_into_the_window() {
+        let cfg = FillerConfig::default();
+        let mut attempts = no_attempts();
+        // The warm-up window is 101..=200. The byte budget binds at slot 150.
+        let cache = warmup_cache_with_window(&[(150, 200)], None, 100);
+        cache.inner.byte_floor.store(150, Ordering::Relaxed);
+        for _ in 0..3 {
+            assert!(plan_round(&cache, 101, 200, &mut attempts, &cfg).is_empty());
+            check_warmup(&cache, 200, &attempts);
+        }
+        assert!(
+            cache.warm(),
+            "101..=149 are below the byte floor and are never filled"
+        );
+    }
+
+    #[tokio::test]
+    async fn warmup_latches_when_the_memory_window_cuts_into_the_window() {
+        let cfg = FillerConfig::default();
+        let mut attempts = no_attempts();
+        // The warm-up window is 101..=200. The Memory window keeps 141..=200.
+        let cache = warmup_cache_with_window(&[(141, 200)], Some(60), 100);
+        for _ in 0..3 {
+            assert!(plan_round(&cache, 101, 200, &mut attempts, &cfg).is_empty());
+            check_warmup(&cache, 200, &attempts);
+        }
+        assert!(
+            cache.warm(),
+            "101..=140 are below the Memory window and are never filled"
+        );
     }
 
     #[tokio::test]
