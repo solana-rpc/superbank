@@ -11,7 +11,7 @@ const DONE: Duration = Duration::from_secs(10);
 fn state_with(permits: usize, inline_max_bytes: usize) -> Arc<AppState> {
     let mut state = test_state_with_primary_cache("http://127.0.0.1:1", 1 << 20);
     let inner = Arc::get_mut(&mut state).expect("unique state");
-    inner.hydration_sem = Arc::new(Semaphore::new(permits));
+    inner.hydration = HydrationAdmission::new(HydrationLimits::shared(permits));
     inner.get_transaction_inline_hydration_max_bytes = inline_max_bytes;
     state
 }

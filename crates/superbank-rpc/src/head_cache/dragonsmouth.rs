@@ -51,10 +51,11 @@ const BLOCK_MACHINE_CONFIG: BlockMachineConfig = BlockMachineConfig {
 async fn run_block_machine_stream(cache: Arc<HeadCache>, cfg: DragonsmouthHeadCacheConfig) {
     let mut backoff = Duration::from_millis(250);
     let max_backoff = Duration::from_secs(5);
+    let mut reconnect = false;
 
     loop {
         let session = CoverageSession::new(cache.clone(), cfg.min_commitment);
-        match connect_and_subscribe(&cfg, cache.clone(), session.id).await {
+        match connect_and_subscribe(&cfg, cache.clone(), session.id, reconnect).await {
             Ok(mut stream) => {
                 info!(
                     endpoint = cfg.endpoint.as_str(),
@@ -76,6 +77,7 @@ async fn run_block_machine_stream(cache: Arc<HeadCache>, cfg: DragonsmouthHeadCa
         }
 
         drop(session);
+        reconnect = true;
         metrics::head_cache_reconnect();
         sleep(backoff).await;
         backoff = (backoff * 2).min(max_backoff);
@@ -401,6 +403,7 @@ async fn connect_and_subscribe(
     cfg: &DragonsmouthHeadCacheConfig,
     cache: Arc<HeadCache>,
     session: u64,
+    reconnect: bool,
 ) -> Result<
     impl futures_util::Stream<Item = Result<BlockMachineOutput<BankBuffer>, String>> + Unpin,
     String,
@@ -417,6 +420,7 @@ async fn connect_and_subscribe(
         .map_err(|e| format!("connect error: {e}"))?;
 
     record_upstream_node(&mut client).await;
+    let from_slot = replay_from(&mut client, &cache, session).await;
 
     // Subscribe to all transaction updates and the reserved reconstruction filters below.
     let mut transactions = HashMap::new();
@@ -430,6 +434,7 @@ async fn connect_and_subscribe(
     let mut request = SubscribeRequest {
         transactions,
         commitment: Some(0),
+        from_slot,
         ..Default::default()
     };
     request.slots.insert(
@@ -463,6 +468,7 @@ async fn connect_and_subscribe(
         .subscribe_with_request(Some(request))
         .await
         .map_err(|e| format!("subscribe_block error: {e}"))?;
+    cache.mark_subscribed(session, from_slot.is_some(), reconnect);
     let source = source
         .scan(super::protocol::Protocol::default(), |protocol, event| {
             futures_util::future::ready(Some(protocol.adapt(event)))
@@ -480,6 +486,32 @@ async fn connect_and_subscribe(
         BLOCK_MACHINE_CONFIG,
     )
     .map(|result| result.map_err(|e| e.to_string())))
+}
+
+/// The anchor of the held slots, when the producer's processed slot is within the replay
+/// bound. A replay error, such as a slot outside the producer's window, ends the stream.
+async fn replay_from(
+    client: &mut GeyserGrpcClient,
+    cache: &HeadCache,
+    session: u64,
+) -> Option<u64> {
+    let anchor = cache.resume_anchor(session)?;
+    let current = client
+        .get_slot(Some(
+            yellowstone_grpc_proto::geyser::CommitmentLevel::Processed,
+        ))
+        .await
+        .inspect_err(|err| warn!("head cache: get_slot before the replay failed: {err}"))
+        .ok()
+        .map(|response| response.slot);
+    let from_slot = cache.plan_replay(session, current);
+    info!(
+        anchor,
+        current,
+        replay = from_slot.is_some(),
+        "head cache: planned the resume replay"
+    );
+    from_slot
 }
 
 async fn record_upstream_node(client: &mut GeyserGrpcClient) {
@@ -1498,5 +1530,420 @@ mod tests {
                 )
                 .is_some()
         );
+    }
+
+    mod resume {
+        use super::*;
+        use crate::head_cache::resume::{CONFLICT, DISABLED, GAP, REPLAY_ERROR, RESUMED};
+        use crate::head_cache::{HeadBankEvent, HeadBankEventKind};
+        use crate::metrics::{head_cache_resume_outcome_count, head_cache_resume_slots_count};
+        use crate::recent_block_responses::{PrebuildShape, RecentBlockKey, RecentBlockResponses};
+        use crate::solana_sdk::signature::Signature;
+        use solana_transaction_status::{TransactionDetails, UiTransactionEncoding};
+        use yellowstone_grpc_proto::prelude::{SlotStatus, subscribe_update::UpdateOneof};
+
+        type Events = Vec<Result<SubscribeUpdate, std::io::Error>>;
+
+        /// Blocks `(slot, parent)`, each with one transaction marked by its slot.
+        fn blocks(chain: &[(u64, u64)]) -> Events {
+            chain
+                .iter()
+                .flat_map(|&(slot, parent)| block_with_transaction(slot, parent, slot as u8))
+                .map(Ok)
+                .collect()
+        }
+
+        fn without(
+            mut events: Vec<SubscribeUpdate>,
+            statuses: &[SlotStatus],
+        ) -> Vec<SubscribeUpdate> {
+            events.retain(|event| {
+                !matches!(event.update_oneof.as_ref(), Some(UpdateOneof::Slot(slot))
+                    if statuses.iter().any(|status| slot.status == *status as i32))
+            });
+            events
+        }
+
+        /// `events` of one block whose BlockMeta names `hash` and `parent_hash` instead.
+        fn rehashed(mut events: Vec<SubscribeUpdate>, hash: u8, parent_hash: u8) -> Events {
+            for event in &mut events {
+                if let Some(UpdateOneof::BlockMeta(meta)) = event.update_oneof.as_mut() {
+                    meta.blockhash = Hash::new_from_array([hash; 32]).to_string();
+                    meta.parent_blockhash = Hash::new_from_array([parent_hash; 32]).to_string();
+                }
+            }
+            events.into_iter().map(Ok).collect()
+        }
+
+        async fn run_events(cache: &Arc<HeadCache>, session: u64, events: Events) -> PumpEnd {
+            let (mut stream, _) = recorded_stream(cache, session, events);
+            pump(cache, session, &mut stream).await
+        }
+
+        fn tx(slot: u64) -> Signature {
+            Signature::from([slot as u8; 64])
+        }
+
+        fn block(cache: &HeadCache, slot: u64) -> Option<[u8; 32]> {
+            cache
+                .get_block(slot, CommitmentLevel::Processed, TransactionDetails::Full)
+                .map(|block| block.metadata().blockhash)
+        }
+
+        fn covered(cache: &HeadCache, start: u64) -> Vec<u64> {
+            cache
+                .coverage
+                .read()
+                .unwrap()
+                .snapshot(start, None, CommitmentLevel::Finalized, Instant::now())
+                .map(|(_, proof)| proof.slots)
+                .unwrap_or_default()
+        }
+
+        fn holds_rows(cache: &HeadCache, slot: u64) -> bool {
+            cache.slot_commitment.contains_key(&slot)
+                || cache.meta_by_signature.contains_key(&tx(slot))
+        }
+
+        fn store_key(slot: u64, hash: u8) -> RecentBlockKey {
+            PrebuildShape {
+                encoding: UiTransactionEncoding::Json,
+                transaction_details: TransactionDetails::Full,
+                rewards: false,
+                max_supported_transaction_version: Some(0),
+            }
+            .key(slot, [hash; 32])
+        }
+
+        async fn store_block(store: &RecentBlockResponses, slot: u64) {
+            let build = async { Ok(axum::body::Bytes::from_static(b"block")) };
+            store
+                .get_or_build(store_key(slot, slot as u8), build)
+                .await
+                .expect("stored");
+        }
+
+        fn apply(
+            store: &RecentBlockResponses,
+            events: &mut tokio::sync::broadcast::Receiver<HeadBankEvent>,
+        ) -> Vec<(u64, HeadBankEventKind)> {
+            let mut applied: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                .map(|event| {
+                    store.apply_event(event);
+                    (event.slot, event.kind)
+                })
+                .collect();
+            applied.sort_unstable_by_key(|(slot, _)| *slot);
+            applied
+        }
+
+        /// Every read path skips `slot` and its transaction.
+        fn assert_hidden(cache: &HeadCache, slot: u64) {
+            let address = Pubkey::new_from_array([slot as u8; 32]);
+            assert!(block(cache, slot).is_none());
+            assert!(
+                cache
+                    .block_identity(slot, CommitmentLevel::Processed)
+                    .is_none()
+            );
+            assert!(cache.block_time_for_slot(slot).is_none());
+            assert!(
+                cache
+                    .get_tx(&tx(slot), CommitmentLevel::Processed)
+                    .is_none()
+            );
+            assert!(
+                cache
+                    .get_meta(&tx(slot), CommitmentLevel::Processed)
+                    .is_none()
+            );
+            assert!(cache.signature_position(&tx(slot)).is_none());
+            assert!(!cache.holds_signature(&tx(slot), None));
+            let hash = [slot as u8; 32];
+            assert!(
+                cache
+                    .blockhash_valid_at_least(hash, 0, CommitmentLevel::Processed)
+                    .is_none()
+            );
+            let listed =
+                cache.signatures_for_address(&address, None, None, 8, CommitmentLevel::Processed);
+            assert!(listed.is_empty());
+        }
+
+        /// A resume cache whose ended first session finalized 10, 11 and 12. The second
+        /// session holds 10 and 11 and replays from 12.
+        async fn held_cache(max_replay: u64) -> (Arc<HeadCache>, CoverageSession) {
+            let cache = Arc::new(HeadCache::new(32, 64).with_resume(Some(max_replay)));
+            let first = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+            let events = blocks(&[(10, 9), (11, 10), (12, 11)]);
+            assert_eq!(
+                run_events(&cache, first.id, events).await,
+                PumpEnd::StreamEnded
+            );
+            drop(first);
+            let second = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+            assert_eq!(cache.resume_anchor(second.id), Some(12));
+            (cache, second)
+        }
+
+        fn usable_count(outcome: &str) -> f64 {
+            let text = String::from_utf8(crate::metrics::export_metrics().unwrap()).unwrap();
+            let name = format!(
+                "superbank_head_cache_reconnect_usable_seconds_count{{outcome=\"{outcome}\"}} "
+            );
+            text.lines()
+                .find_map(|line| line.strip_prefix(name.as_str())?.trim().parse().ok())
+                .unwrap_or(0.0)
+        }
+
+        #[tokio::test]
+        async fn same_hashes_keep_the_held_slots_and_their_recent_store_responses() {
+            let (resumed, kept) = (
+                head_cache_resume_outcome_count(RESUMED),
+                head_cache_resume_slots_count("kept"),
+            );
+            let usable = usable_count(RESUMED);
+            let cache = Arc::new(HeadCache::new(32, 64).with_resume(Some(8)));
+            let store = RecentBlockResponses::new(1 << 20);
+            let mut events = cache.subscribe_bank_events();
+            let first = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+            let chain = blocks(&[(10, 9), (11, 10), (12, 11)]);
+            assert_eq!(
+                run_events(&cache, first.id, chain).await,
+                PumpEnd::StreamEnded
+            );
+            for slot in [10, 11] {
+                cache.note_block_height(slot, 100 + slot);
+                cache.note_block_time(slot, 1_000 + slot as i64);
+            }
+            for slot in [10, 11, 12] {
+                store_block(&store, slot).await;
+            }
+            apply(&store, &mut events);
+            drop(first);
+            // Only the anchor leaves the head; the held slots keep their store entries.
+            assert_eq!(apply(&store, &mut events), [(12, HeadBankEventKind::Reset)]);
+            assert!(!store.contains(&store_key(12, 12)));
+            assert!(store.contains(&store_key(10, 10)) && store.contains(&store_key(11, 11)));
+
+            let second = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+            assert_eq!(cache.resume_anchor(second.id), Some(12));
+            assert_eq!(cache.plan_replay(second.id, Some(20)), Some(12));
+            cache.mark_subscribed(second.id, true, true);
+            for slot in [10, 11] {
+                assert!(holds_rows(&cache, slot));
+                assert_hidden(&cache, slot);
+            }
+            assert_eq!(cache.latest_slot_at_least(CommitmentLevel::Finalized), 0);
+            assert!(
+                cache
+                    .latest_blockhash_info_at_least(CommitmentLevel::Processed)
+                    .is_none()
+            );
+            assert!(
+                cache
+                    .latest_block_height_at_least(CommitmentLevel::Processed)
+                    .is_none()
+            );
+            assert!(
+                cache
+                    .transaction_count_overlay_at_least(CommitmentLevel::Processed, 0)
+                    .is_none()
+            );
+            assert!(covered(&cache, 10).is_empty());
+
+            let replay = blocks(&[(12, 11), (13, 12)]);
+            assert_eq!(
+                run_events(&cache, second.id, replay).await,
+                PumpEnd::StreamEnded
+            );
+            apply(&store, &mut events);
+            assert_eq!(covered(&cache, 10), [10, 11, 12, 13]);
+            for slot in [10, 11] {
+                assert_eq!(block(&cache, slot), Some([slot as u8; 32]));
+                assert!(
+                    cache
+                        .get_tx(&tx(slot), CommitmentLevel::Finalized)
+                        .is_some()
+                );
+                assert_eq!(cache.block_time_for_slot(slot), Some(1_000 + slot as i64));
+                assert_eq!(
+                    cache.block_identity(slot, CommitmentLevel::Confirmed),
+                    Some(([slot as u8; 32], CommitmentLevel::Finalized))
+                );
+                assert!(store.contains(&store_key(slot, slot as u8)));
+            }
+            let overlay = cache.transaction_count_overlay_at_least(CommitmentLevel::Finalized, 9);
+            assert_eq!(overlay.map(|overlay| overlay.transaction_count), Some(4));
+            assert!(head_cache_resume_outcome_count(RESUMED) > resumed);
+            assert!(head_cache_resume_slots_count("kept") >= kept + 2);
+            assert!(usable_count(RESUMED) > usable);
+        }
+
+        #[tokio::test]
+        async fn a_hash_conflict_drops_the_held_slots() {
+            let conflicts = head_cache_resume_outcome_count(CONFLICT);
+            let dropped = head_cache_resume_slots_count("dropped");
+            // Another block at the anchor slot, then a finalized child that skips the anchor.
+            let other_anchor = rehashed(block_with_transaction(12, 11, 12), 0xAB, 11)
+                .into_iter()
+                .chain(rehashed(block_with_transaction(13, 12, 13), 13, 0xAB))
+                .collect::<Events>();
+            // The second replay proves no parent edge, so its coverage is not yet usable.
+            for (replay, proof) in [(other_anchor, vec![12, 13]), (blocks(&[(13, 11)]), vec![])] {
+                let (cache, second) = held_cache(8).await;
+                assert_eq!(cache.plan_replay(second.id, Some(14)), Some(12));
+                cache.mark_subscribed(second.id, true, true);
+                assert_eq!(
+                    run_events(&cache, second.id, replay).await,
+                    PumpEnd::StreamEnded
+                );
+                for slot in [10, 11] {
+                    assert!(!holds_rows(&cache, slot), "{slot}");
+                    assert_hidden(&cache, slot);
+                }
+                assert_eq!(covered(&cache, 10), proof);
+                assert!(cache.get_tx(&tx(13), CommitmentLevel::Finalized).is_some());
+            }
+            assert!(head_cache_resume_outcome_count(CONFLICT) >= conflicts + 2);
+            assert!(head_cache_resume_slots_count("dropped") >= dropped + 4);
+        }
+
+        #[tokio::test]
+        async fn a_gap_larger_than_the_bound_drops_the_held_slots() {
+            let gaps = head_cache_resume_outcome_count(GAP);
+            // The producer is 9 slots past the anchor before the subscribe.
+            let (cache, second) = held_cache(8).await;
+            assert_eq!(cache.plan_replay(second.id, Some(21)), None);
+            cache.mark_subscribed(second.id, false, true);
+            assert!(!holds_rows(&cache, 10) && !holds_rows(&cache, 11));
+            assert_eq!(cache.resume_anchor(second.id), None);
+
+            // The stream finalizes past the bound without proving the anchor.
+            let (cache, second) = held_cache(8).await;
+            assert_eq!(cache.plan_replay(second.id, Some(14)), Some(12));
+            cache.mark_subscribed(second.id, true, true);
+            assert_eq!(
+                run_events(&cache, second.id, blocks(&[(19, 18)])).await,
+                PumpEnd::StreamEnded
+            );
+            assert!(holds_rows(&cache, 11), "the bound is not passed yet");
+            assert_eq!(
+                run_events(&cache, second.id, blocks(&[(21, 20)])).await,
+                PumpEnd::StreamEnded
+            );
+            assert!(!holds_rows(&cache, 10) && !holds_rows(&cache, 11));
+            assert_hidden(&cache, 11);
+            assert!(block(&cache, 21).is_some());
+            assert!(head_cache_resume_outcome_count(GAP) >= gaps + 2);
+        }
+
+        #[tokio::test]
+        async fn a_replay_error_drops_the_held_slots() {
+            let errors = head_cache_resume_outcome_count(REPLAY_ERROR);
+            // A failed connect asks for no replay, so the next session still holds the slots.
+            let (cache, second) = held_cache(8).await;
+            drop(second);
+            let third = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+            assert_eq!(cache.resume_anchor(third.id), Some(12));
+            assert_eq!(cache.plan_replay(third.id, Some(14)), Some(12));
+            cache.mark_subscribed(third.id, true, true);
+            // The producer rejects the replay as the first stream item.
+            let error = vec![Err(std::io::Error::other("replay is out of range"))];
+            assert_eq!(
+                run_events(&cache, third.id, error).await,
+                PumpEnd::StreamError
+            );
+            assert!(holds_rows(&cache, 11));
+            assert_hidden(&cache, 11);
+            drop(third);
+            assert!(!holds_rows(&cache, 10) && !holds_rows(&cache, 11));
+            let fourth = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+            assert_eq!(cache.resume_anchor(fourth.id), None);
+
+            // The slot query before the subscribe failed.
+            let (cache, second) = held_cache(8).await;
+            assert_eq!(cache.plan_replay(second.id, None), None);
+            assert!(!holds_rows(&cache, 10) && !holds_rows(&cache, 11));
+            assert!(head_cache_resume_outcome_count(REPLAY_ERROR) >= errors + 2);
+        }
+
+        #[tokio::test]
+        async fn old_slots_the_new_stream_does_not_confirm_are_dropped() {
+            let cache = Arc::new(HeadCache::new(32, 64).with_resume(Some(8)));
+            let first = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+            let mut events = blocks(&[(10, 9), (11, 10), (12, 11)]);
+            let processed = without(
+                block_with_transaction(13, 12, 13),
+                &[SlotStatus::SlotConfirmed, SlotStatus::SlotFinalized],
+            );
+            let confirmed = without(
+                block_with_transaction(14, 13, 14),
+                &[SlotStatus::SlotFinalized],
+            );
+            events.extend(processed.into_iter().chain(confirmed).map(Ok));
+            assert_eq!(
+                run_events(&cache, first.id, events).await,
+                PumpEnd::StreamEnded
+            );
+            assert!(cache.get_tx(&tx(14), CommitmentLevel::Confirmed).is_some());
+            drop(first);
+            for slot in [12, 13, 14] {
+                assert!(!holds_rows(&cache, slot), "{slot}");
+            }
+            let second = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+            assert_eq!(cache.plan_replay(second.id, Some(15)), Some(12));
+            cache.mark_subscribed(second.id, true, true);
+            let replay = blocks(&[(12, 11)]);
+            assert_eq!(
+                run_events(&cache, second.id, replay).await,
+                PumpEnd::StreamEnded
+            );
+            assert_eq!(covered(&cache, 10), [10, 11, 12]);
+            for slot in [13, 14] {
+                assert!(block(&cache, slot).is_none());
+                assert!(
+                    cache
+                        .get_tx(&tx(slot), CommitmentLevel::Processed)
+                        .is_none()
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn without_the_flag_a_reconnect_clears_every_slot() {
+            let disabled = head_cache_resume_outcome_count(DISABLED);
+            let cache = Arc::new(HeadCache::new(32, 64));
+            let mut events = cache.subscribe_bank_events();
+            let store = RecentBlockResponses::new(1 << 20);
+            let first = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+            let chain = blocks(&[(10, 9), (11, 10), (12, 11)]);
+            assert_eq!(
+                run_events(&cache, first.id, chain).await,
+                PumpEnd::StreamEnded
+            );
+            for slot in [10, 11, 12] {
+                store_block(&store, slot).await;
+            }
+            apply(&store, &mut events);
+            drop(first);
+            let evicted = [10, 11, 12].map(|slot| (slot, HeadBankEventKind::Evicted));
+            assert_eq!(apply(&store, &mut events), evicted);
+            assert_eq!(store.resident().0, 0);
+            assert!(cache.slot_commitment.is_empty() && cache.meta_by_signature.is_empty());
+
+            let second = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+            assert_eq!(cache.resume_anchor(second.id), None);
+            assert_eq!(cache.plan_replay(second.id, Some(14)), None);
+            cache.mark_subscribed(second.id, false, true);
+            let replay = blocks(&[(12, 11), (13, 12)]);
+            assert_eq!(
+                run_events(&cache, second.id, replay).await,
+                PumpEnd::StreamEnded
+            );
+            assert!(block(&cache, 11).is_none());
+            assert_eq!(covered(&cache, 10), [12, 13]);
+            assert!(head_cache_resume_outcome_count(DISABLED) > disabled);
+        }
     }
 }

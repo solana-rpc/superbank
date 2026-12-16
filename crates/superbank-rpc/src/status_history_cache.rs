@@ -12,7 +12,9 @@
 
 use crate::solana_sdk::signature::Signature;
 use moka::future::Cache;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 /// Budgeted resident bytes per entry (64-byte key, 16-byte value, and the cache's
 /// per-entry bookkeeping, measured near 330 bytes with a TTL), used to turn the byte
@@ -34,6 +36,14 @@ struct Absent {
 pub(crate) struct StatusHistoryCache {
     inner: Option<Cache<Signature, Absent>>,
     ttl: Duration,
+    write_epochs: Option<Arc<[Mutex<u64>; 256]>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PendingAbsence {
+    signature: Signature,
+    disk_tip: u64,
+    epoch: u64,
 }
 
 // Only the handler with both local tiers consults the cache.
@@ -52,7 +62,53 @@ impl StatusHistoryCache {
                 .time_to_live(ttl)
                 .build()
         });
-        Self { inner, ttl }
+        Self {
+            inner,
+            ttl,
+            write_epochs: None,
+        }
+    }
+
+    pub(crate) fn for_transactions(max_entries: u64, max_bytes: u64, ttl: Duration) -> Self {
+        let mut cache = Self::new(max_entries, max_bytes, ttl);
+        if cache.enabled() {
+            cache.write_epochs = Some(Arc::new(std::array::from_fn(|_| Mutex::new(0))));
+        }
+        cache
+    }
+
+    // Signatures sharing a bucket can suppress a concurrent insert. Existing entries are keyed by signature.
+    fn write_epoch(&self, signature: &Signature) -> Option<&Mutex<u64>> {
+        self.write_epochs
+            .as_ref()
+            .map(|epochs| &epochs[usize::from(signature.as_array()[0])])
+    }
+
+    pub(crate) async fn pending_absence(
+        &self,
+        signature: Signature,
+        disk_tip: Option<u64>,
+    ) -> Option<PendingAbsence> {
+        let disk_tip = disk_tip?;
+        let epoch = *self.write_epoch(&signature)?.lock().await;
+        Some(PendingAbsence {
+            signature,
+            disk_tip,
+            epoch,
+        })
+    }
+
+    pub(crate) async fn insert_if_current(&self, pending: PendingAbsence) -> bool {
+        let Some(epoch) = self.write_epoch(&pending.signature) else {
+            return false;
+        };
+        let current = epoch.lock().await;
+        if *current != pending.epoch {
+            return false;
+        }
+        self.insert_absent(pending.signature, pending.disk_tip, Instant::now())
+            .await;
+        true
     }
 
     #[cfg(test)]
@@ -89,6 +145,16 @@ impl StatusHistoryCache {
             now.saturating_duration_since(entry.at) < self.ttl
                 && disk_floor <= entry.disk_tip.saturating_add(1)
         })
+    }
+
+    /// Drop the recorded absence of `signature`. Returns whether one was kept.
+    pub(crate) async fn forget(&self, signature: &Signature) -> bool {
+        let (Some(epoch), Some(cache)) = (self.write_epoch(signature), &self.inner) else {
+            return false;
+        };
+        let mut current = epoch.lock().await;
+        *current = current.wrapping_add(1);
+        cache.remove(signature).await.is_some()
     }
 
     #[cfg(test)]

@@ -80,6 +80,20 @@ pub struct RpcConfig {
     #[arg(long, env = "RPC_BACKEND_QUEUE_TIMEOUT_MS", default_value_t = 250)]
     pub(crate) rpc_backend_queue_timeout_ms: u64,
 
+    /// Maximum getBlock builds that load or hold a payload while they wait for a hydration
+    /// permit; zero disables the limit.
+    #[arg(long, env = "GET_BLOCK_QUEUE_MAX_PENDING", default_value_t = 0)]
+    pub(crate) get_block_queue_max_pending: usize,
+
+    /// Maximum approximate payload bytes those getBlock builds hold; zero disables the limit.
+    #[arg(long, env = "GET_BLOCK_QUEUE_MAX_PENDING_BYTES", default_value_t = 0)]
+    pub(crate) get_block_queue_max_pending_bytes: u64,
+
+    /// Least request time left to start a getBlock payload load or permit wait (milliseconds);
+    /// zero disables the check.
+    #[arg(long, env = "GET_BLOCK_QUEUE_MIN_REMAINING_MS", default_value_t = 0)]
+    pub(crate) get_block_queue_min_remaining_ms: u64,
+
     /// Maximum serialized getBlock result bytes retained in memory; zero disables the cache.
     #[arg(long, env = "GET_BLOCK_RESPONSE_CACHE_MAX_BYTES", default_value_t = 0)]
     pub(crate) get_block_response_cache_max_bytes: u64,
@@ -152,6 +166,32 @@ pub struct RpcConfig {
         value_parser = clap::value_parser!(u64).range(1..=300)
     )]
     pub(crate) signature_status_history_cache_ttl_secs: u64,
+
+    /// Signatures whose null primary getTransaction answer is remembered; zero (the
+    /// default) disables the absence cache.
+    #[arg(
+        long,
+        env = "GET_TRANSACTION_HISTORY_CACHE_ENTRIES",
+        default_value_t = 0
+    )]
+    pub(crate) get_transaction_history_cache_entries: u64,
+
+    /// Memory bound for the getTransaction absence cache (bytes; ~384 per entry).
+    #[arg(
+        long,
+        env = "GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES",
+        default_value_t = 64 * 1024 * 1024
+    )]
+    pub(crate) get_transaction_history_cache_max_bytes: u64,
+
+    /// How long a null primary getTransaction answer may skip the primary (seconds, 1-300).
+    #[arg(
+        long,
+        env = "GET_TRANSACTION_HISTORY_CACHE_TTL_SECS",
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(1..=300)
+    )]
+    pub(crate) get_transaction_history_cache_ttl_secs: u64,
 
     /// Compress JSON-RPC responses when the client advertises gzip support.
     #[arg(long, env = "RPC_RESPONSE_GZIP_ENABLED", default_value_t = false)]
@@ -592,10 +632,29 @@ pub struct RpcConfig {
     #[arg(long, env = "HYDRATION_CPU_CONCURRENCY", default_value_t = 8)]
     pub(crate) hydration_cpu_concurrency: usize,
 
+    /// Hydration permits that only getTransaction and getTransactionsForAddress may use.
+    /// Must be below HYDRATION_CPU_CONCURRENCY. 0 disables.
+    #[arg(long, env = "HYDRATION_TRANSACTION_RESERVE", default_value_t = 0)]
+    pub(crate) hydration_transaction_reserve: usize,
+
     /// Max blocking threads one getBlock full/accounts build may use. Extra
     /// threads come from the hydration pool only when free; 1 disables.
     #[arg(long, env = "GET_BLOCK_HYDRATION_PARALLELISM", default_value_t = 4)]
     pub(crate) get_block_hydration_parallelism: usize,
+
+    /// Max hydration permits that all getBlock builds hold together, extra chunks
+    /// included. 0 leaves getBlock limited only by the pool and the reserve.
+    #[arg(long, env = "GET_BLOCK_HYDRATION_MAX_PERMITS", default_value_t = 0)]
+    pub(crate) get_block_hydration_max_permits: usize,
+
+    /// Hydration permits that getBlock builds from the disk cache or ClickHouse hold
+    /// while other requests wait; idle permits may be borrowed. 0 disables.
+    #[arg(
+        long,
+        env = "GET_BLOCK_HYDRATION_HISTORICAL_PERMITS",
+        default_value_t = 0
+    )]
+    pub(crate) get_block_hydration_historical_permits: usize,
 
     /// getTransaction records of at most this many bytes hydrate on the async worker
     /// without a hydration permit. 0 disables.
@@ -761,6 +820,21 @@ pub struct RpcConfig {
     pub(crate) head_cache_commitment_wait_max_waiters: usize,
 
     #[cfg(feature = "grpc-head-cache")]
+    /// Keep verified finalized head slots across a reconnect. The next subscription replays
+    /// from the newest one and must prove its blockhash before reads see the older slots.
+    #[arg(long, env = "HEAD_CACHE_RESUME", default_value_t = false)]
+    pub(crate) head_cache_resume: bool,
+
+    #[cfg(feature = "grpc-head-cache")]
+    /// Longest replay, in slots, that a resume asks for; a larger gap rebuilds the head clean.
+    #[arg(
+        long,
+        env = "HEAD_CACHE_RESUME_MAX_REPLAY_SLOTS",
+        default_value_t = 256
+    )]
+    pub(crate) head_cache_resume_max_replay_slots: u64,
+
+    #[cfg(feature = "grpc-head-cache")]
     /// Max gRPC decoding message size (bytes).
     #[arg(long, env = "GRPC_MAX_DECODING_BYTES", default_value_t = 67_108_864)]
     pub(crate) grpc_max_decoding_bytes: usize,
@@ -784,6 +858,20 @@ pub struct RpcConfig {
     /// Blocking threads for prebuilds, separate from HYDRATION_CPU_CONCURRENCY.
     #[arg(long, env = "GET_BLOCK_PREBUILD_CONCURRENCY", default_value_t = 1)]
     pub(crate) get_block_prebuild_concurrency: usize,
+
+    #[cfg(feature = "grpc-head-cache")]
+    /// Recent request lookups a shape needs before it is prebuilt; zero prebuilds every shape.
+    #[arg(long, env = "GET_BLOCK_PREBUILD_MIN_DEMAND", default_value_t = 0)]
+    pub(crate) get_block_prebuild_min_demand: u32,
+
+    #[cfg(feature = "grpc-head-cache")]
+    /// Prebuilds that may wait for a permit; the oldest slots leave first.
+    #[arg(
+        long,
+        env = "GET_BLOCK_PREBUILD_QUEUE_MAX_ENTRIES",
+        default_value_t = crate::recent_block_responses::PREBUILD_QUEUE_DEFAULT_MAX_ENTRIES
+    )]
+    pub(crate) get_block_prebuild_queue_max_entries: usize,
 
     // --- Optional local ClickHouse cache of recent finalized slots ---
     #[cfg(feature = "disk-cache")]
@@ -1433,6 +1521,38 @@ mod config_tests {
     }
 
     #[test]
+    fn get_transaction_history_cache_flags() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.get_transaction_history_cache_entries, 0);
+        assert_eq!(
+            cfg.get_transaction_history_cache_max_bytes,
+            64 * 1024 * 1024
+        );
+        assert_eq!(cfg.get_transaction_history_cache_ttl_secs, 300);
+
+        let _entries = EnvVarGuard::set("GET_TRANSACTION_HISTORY_CACHE_ENTRIES", "100000");
+        let _bytes = EnvVarGuard::set("GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES", "1048576");
+        let _ttl = EnvVarGuard::set("GET_TRANSACTION_HISTORY_CACHE_TTL_SECS", "60");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.get_transaction_history_cache_entries, 100_000);
+        assert_eq!(cfg.get_transaction_history_cache_max_bytes, 1_048_576);
+        assert_eq!(cfg.get_transaction_history_cache_ttl_secs, 60);
+
+        for ttl in ["0", "301"] {
+            assert!(
+                RpcConfig::try_parse_from([
+                    "superbank-rpc",
+                    "--get-transaction-history-cache-ttl-secs",
+                    ttl,
+                ])
+                .is_err(),
+                "{ttl}"
+            );
+        }
+    }
+
+    #[test]
     fn backend_admission_defaults_leave_it_off() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let cfg = RpcConfig::parse_from(["superbank-rpc"]);
@@ -1444,6 +1564,27 @@ mod config_tests {
         let cfg = RpcConfig::parse_from(["superbank-rpc", "--rpc-backend-queue-timeout-ms", "50"]);
         assert_eq!(cfg.rpc_backend_concurrency_limit, 64);
         assert_eq!(cfg.rpc_backend_queue_timeout_ms, 50);
+    }
+
+    #[test]
+    fn get_block_queue_defaults_leave_it_off() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.get_block_queue_max_pending, 0);
+        assert_eq!(cfg.get_block_queue_max_pending_bytes, 0);
+        assert_eq!(cfg.get_block_queue_min_remaining_ms, 0);
+
+        let _bytes = EnvVarGuard::set("GET_BLOCK_QUEUE_MAX_PENDING_BYTES", "1073741824");
+        let cfg = RpcConfig::parse_from([
+            "superbank-rpc",
+            "--get-block-queue-max-pending",
+            "64",
+            "--get-block-queue-min-remaining-ms",
+            "2000",
+        ]);
+        assert_eq!(cfg.get_block_queue_max_pending, 64);
+        assert_eq!(cfg.get_block_queue_max_pending_bytes, 1 << 30);
+        assert_eq!(cfg.get_block_queue_min_remaining_ms, 2_000);
     }
 
     #[test]
@@ -1491,6 +1632,9 @@ mod config_tests {
         assert!(cfg.get_block_response_cache_share_confirmed);
         assert!(cfg.get_block_response_cache_unsupported_version);
         assert_eq!(cfg.get_block_hydration_parallelism, 4);
+        assert_eq!(cfg.hydration_transaction_reserve, 0);
+        assert_eq!(cfg.get_block_hydration_max_permits, 0);
+        assert_eq!(cfg.get_block_hydration_historical_permits, 0);
         assert_eq!(cfg.get_transaction_inline_hydration_max_bytes, 0);
         assert!(!cfg.rpc_response_gzip_enabled);
         assert!(!cfg.metrics_capture_x_endpoint());
@@ -1775,15 +1919,21 @@ mod config_tests {
             assert_eq!(cfg.head_cache_commitment_wait_ms, 0);
             assert_eq!(cfg.head_cache_commitment_wait_max_waiters, 1024);
             assert_eq!(cfg.head_cache_max_per_address, 10_000);
+            assert!(!cfg.head_cache_resume);
+            assert_eq!(cfg.head_cache_resume_max_replay_slots, 256);
             let cfg = RpcConfig::parse_from([
                 "superbank-rpc",
                 "--head-cache-commitment-wait-ms=400",
                 "--head-cache-commitment-wait-max-waiters=8",
                 "--head-cache-max-per-address=2500",
+                "--head-cache-resume",
+                "--head-cache-resume-max-replay-slots=64",
             ]);
             assert_eq!(cfg.head_cache_commitment_wait_ms, 400);
             assert_eq!(cfg.head_cache_commitment_wait_max_waiters, 8);
             assert_eq!(cfg.head_cache_max_per_address, 2_500);
+            assert!(cfg.head_cache_resume);
+            assert_eq!(cfg.head_cache_resume_max_replay_slots, 64);
             assert!(RpcConfig::parse_from(["superbank-rpc"]).get_blocks_clamp_to_head_tip);
             let cfg =
                 RpcConfig::parse_from(["superbank-rpc", "--get-blocks-clamp-to-head-tip=false"]);
@@ -1819,6 +1969,8 @@ mod config_tests {
         assert_eq!(cfg.get_block_recent_store_max_bytes, 0);
         assert_eq!(cfg.get_block_prebuild_shapes, PrebuildShapes::default());
         assert_eq!(cfg.get_block_prebuild_concurrency, 1);
+        assert_eq!(cfg.get_block_prebuild_min_demand, 0);
+        assert_eq!(cfg.get_block_prebuild_queue_max_entries, 256);
 
         let cfg = RpcConfig::parse_from([
             "superbank-rpc",
@@ -1829,9 +1981,15 @@ mod config_tests {
              transactionDetails=signatures,encoding=json:transactionDetails=full:rewards=false:maxSupportedTransactionVersion=0",
             "--get-block-prebuild-concurrency",
             "2",
+            "--get-block-prebuild-min-demand",
+            "10",
+            "--get-block-prebuild-queue-max-entries",
+            "64",
         ]);
         assert_eq!(cfg.get_block_recent_store_max_bytes, 1 << 30);
         assert_eq!(cfg.get_block_prebuild_concurrency, 2);
+        assert_eq!(cfg.get_block_prebuild_min_demand, 10);
+        assert_eq!(cfg.get_block_prebuild_queue_max_entries, 64);
         assert_eq!(
             cfg.get_block_prebuild_shapes.0,
             vec![

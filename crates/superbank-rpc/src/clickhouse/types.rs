@@ -5,6 +5,18 @@
 
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignatureLookupSource {
+    Primary,
+    SlotCache,
+}
+
+pub(crate) type PrimaryTransactionRead = (
+    Option<StoredTransactionRecord>,
+    QueryTimings,
+    SignatureLookupSource,
+);
+
 #[derive(Debug, Clone)]
 pub struct QueryTimings {
     pub elapsed_ms: u64,

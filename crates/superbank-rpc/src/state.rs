@@ -10,11 +10,13 @@ use std::time::Duration;
 use solana_commitment_config::CommitmentLevel;
 use solana_epoch_schedule::EpochSchedule;
 use tokio::sync::futures::OwnedNotified;
-use tokio::sync::{AcquireError, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore};
 
+use crate::admission::get_block_queue::GetBlockQueue;
 use crate::block_response_cache::BlockResponseCache;
 use crate::clickhouse::ClickHouseClient;
 use crate::get_transaction_primary_cache::PrimaryTransactionCache;
+use crate::hydration_admission::{HydrationAdmission, HydrationClass, HydrationPermit};
 use crate::metrics;
 use crate::processing::ProcessingError;
 use crate::request_filter::RpcParameterFilterSet;
@@ -52,19 +54,28 @@ pub(crate) struct AppState {
     pub(crate) rpc_request_timeout: Duration,
     pub(crate) emit_http_errors: bool,
     pub(crate) metrics_header_capture: MetricsHeaderCaptureConfig,
-    pub(crate) hydration_sem: Arc<Semaphore>,
+    /// `HYDRATION_CPU_CONCURRENCY` permits, admitted by request class.
+    pub(crate) hydration: HydrationAdmission,
     pub(crate) get_block_hydration_parallelism: usize,
     /// getTransaction records up to this many bytes hydrate on the async worker; 0 disables.
     pub(crate) get_transaction_inline_hydration_max_bytes: usize,
     pub(crate) block_response_cache: BlockResponseCache,
     pub(crate) get_transaction_primary_cache: PrimaryTransactionCache,
     pub(crate) get_block_response_cache_share_confirmed: bool,
+    /// getBlock builds that load or hold a payload while they wait for a hydration permit.
+    pub(crate) get_block_queue: GetBlockQueue,
     /// Primary no-row answers for history status searches (disabled unless sized).
     #[cfg_attr(
         not(all(feature = "disk-cache", feature = "grpc-head-cache")),
         allow(dead_code)
     )]
     pub(crate) status_history_cache: StatusHistoryCache,
+    /// Primary null answers for unpinned getTransaction requests (disabled unless sized).
+    #[cfg_attr(
+        not(all(feature = "disk-cache", feature = "grpc-head-cache")),
+        allow(dead_code)
+    )]
+    pub(crate) transaction_history_cache: StatusHistoryCache,
     pub(crate) epoch_schedule: EpochSchedule,
     #[cfg(feature = "grpc-head-cache")]
     pub(crate) head_cache: Option<Arc<HeadCache>>,
@@ -91,13 +102,14 @@ impl AppState {
         self.disk_cache.as_ref()?.get()
     }
 
-    /// Waits for a `hydration_sem` permit and records the wait under `method`.
+    /// Waits for a `class` hydration permit and records the wait under `method`.
     pub(crate) async fn acquire_hydration_permit(
         &self,
         method: &'static str,
-    ) -> Result<OwnedSemaphorePermit, AcquireError> {
+        class: HydrationClass,
+    ) -> HydrationPermit {
         let _wait = metrics::HydrationPermitWait::start(method);
-        self.hydration_sem.clone().acquire_owned().await
+        self.hydration.acquire(class).await
     }
 
     pub(crate) async fn resolve_latest_slot_with_source(

@@ -364,6 +364,10 @@ pub(crate) struct RouteMetric {
     /// Created by a handler the JSON-RPC dispatcher is polling.
     dispatched: bool,
     get_block_shape: Option<metrics::GetBlockRequestShape>,
+    /// Head tip minus the requested getBlock slot, or why no tip was usable.
+    get_block_slot_age: Option<Result<u64, &'static str>>,
+    /// The getBlock recent store took the request, whatever `source` it reports.
+    get_block_recent_store: bool,
     x_endpoint: Option<String>,
     x_rpc_node: Option<String>,
     x_subscription_id: Option<String>,
@@ -386,6 +390,8 @@ impl RouteMetric {
             timeout: state.rpc_request_timeout,
             dispatched: in_handler_poll(),
             get_block_shape: None,
+            get_block_slot_age: None,
+            get_block_recent_store: false,
             x_endpoint: request_headers.x_endpoint,
             x_rpc_node: request_headers.x_rpc_node,
             x_subscription_id: request_headers.x_subscription_id,
@@ -478,6 +484,22 @@ impl RouteMetric {
     pub(crate) fn get_block_shape(&mut self, shape: metrics::GetBlockRequestShape) {
         self.get_block_shape = Some(shape);
     }
+
+    /// Records `age` in the getBlock slot-age histogram under the final tier when the route is
+    /// recorded, so requests that time out or are dropped count too.
+    pub(crate) fn get_block_slot_age(&mut self, age: Result<u64, &'static str>) {
+        self.get_block_slot_age = Some(age);
+    }
+
+    #[cfg(feature = "grpc-head-cache")]
+    pub(crate) fn get_block_recent_store(&mut self, took_request: bool) {
+        self.get_block_recent_store = took_request;
+    }
+}
+
+/// The tier label of the getBlock slot-age histogram: the route source, or `recent_store`.
+fn get_block_slot_age_tier(source: &'static str, recent_store: bool) -> &'static str {
+    if recent_store { "recent_store" } else { source }
 }
 
 /// The tier that served a successful getBlock request; any other outcome is `other`.
@@ -520,6 +542,14 @@ impl Drop for RouteMetric {
         );
         if let Some(shape) = self.get_block_shape {
             metrics::get_block_request_shape(shape, get_block_shape_tier(self.source, outcome));
+        }
+        match self.get_block_slot_age {
+            Some(Ok(slots)) => metrics::get_block_slot_age(
+                get_block_slot_age_tier(self.source, self.get_block_recent_store),
+                slots,
+            ),
+            Some(Err(reason)) => metrics::get_block_slot_age_skipped(reason),
+            None => {}
         }
         metrics::route(metrics::RouteMetricLabels {
             method: self.method,
@@ -1051,6 +1081,9 @@ async fn dispatch_json_rpc_request(
     });
     let dispatch =
         crate::admission::backend_request_scope(backend_admission, mark_handler_polls(dispatch));
+    // A batch item keeps the deadline of its batch envelope.
+    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let dispatch = crate::admission::deadline::with_request_deadline(deadline, dispatch);
     let result = if let Some(timeout) = timeout {
         match tokio::time::timeout(timeout, dispatch).await {
             Ok(result) => result,
@@ -1239,6 +1272,7 @@ async fn execute_batch_requests(
     state: Arc<AppState>,
     request_metric_labels: metrics::RequestHeaderMetricLabels,
     requests: Vec<Value>,
+    deadline: tokio::time::Instant,
 ) -> Result<Response, StatusCode> {
     let batch_len = requests.len();
     let parallelism = state.rpc_batch_concurrency_limit.max(1).min(batch_len);
@@ -1282,7 +1316,10 @@ async fn execute_batch_requests(
                         response_header_metrics_context,
                         metrics::with_request_metric_labels(
                             request_metric_labels,
-                            Box::pin(dispatch_json_rpc_request(state, dispatch_request, None)),
+                            crate::admission::deadline::with_request_deadline(
+                                Some(deadline),
+                                Box::pin(dispatch_json_rpc_request(state, dispatch_request, None)),
+                            ),
                         ),
                     )
                     .await
@@ -1369,9 +1406,10 @@ async fn handle_batch_request(
         }
 
         let timeout = state.rpc_request_timeout;
-        match tokio::time::timeout(
-            timeout,
-            execute_batch_requests(state, request_metric_labels, requests),
+        let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(
+            deadline,
+            execute_batch_requests(state, request_metric_labels, requests, deadline),
         )
         .await
         {
@@ -2127,6 +2165,18 @@ mod route_tests {
         );
         for explicit in [ROUTE_OUTCOME_SUCCESS, ROUTE_OUTCOME_RPC_ERROR] {
             assert_eq!(route_drop_outcome(explicit, true, true), explicit);
+        }
+    }
+
+    #[test]
+    fn get_block_slot_age_tier_is_the_route_source_or_the_recent_store() {
+        for source in [
+            ROUTE_SOURCE_NONE,
+            ROUTE_SOURCE_CLICKHOUSE,
+            ROUTE_SOURCE_RESPONSE_CACHE,
+        ] {
+            assert_eq!(get_block_slot_age_tier(source, false), source);
+            assert_eq!(get_block_slot_age_tier(source, true), "recent_store");
         }
     }
 

@@ -260,6 +260,7 @@ async fn store_task_evicts_discarded_blocks_and_clears_after_lag() {
         slot: SLOT,
         blockhash,
         kind,
+        at: std::time::Instant::now(),
     };
     let entries = || stored.recent_block_responses.resident().0;
 

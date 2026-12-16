@@ -31,7 +31,7 @@ fn link(slot: u64) -> Link {
 }
 
 /// Extend the head's verified finalized chain to `tip` and refresh its tip age.
-fn advance_head(head: &HeadCache, from: u64, tip: u64) {
+pub(super) fn advance_head(head: &HeadCache, from: u64, tip: u64) {
     let mut proof = head.coverage.write().unwrap();
     for slot in from..=tip {
         proof.metadata(link(slot));
@@ -53,7 +53,7 @@ fn detailed(lookups: &DiskStatusLookups) -> Vec<Option<u64>> {
 }
 
 /// Hold every local query permit so a local read that must query waits out its deadline.
-async fn hold_local_queries(cache: &DiskCache) -> tokio::sync::SemaphorePermit<'_> {
+pub(super) async fn hold_local_queries(cache: &DiskCache) -> tokio::sync::SemaphorePermit<'_> {
     let sem = &cache.inner.local.http_query_sem;
     sem.acquire_many(sem.available_permits() as u32)
         .await
@@ -236,6 +236,26 @@ async fn status_history_cache_clickhouse_integration() {
     let only_absent = [absent, other_absent];
     let (value, primary) = h.statuses(&only_absent).await;
     assert_eq!((value, primary), (json!([null, null]), 0));
+
+    let landed = named_signature("late", 250);
+    assert_eq!(h.statuses(&[landed]).await, (json!([null]), 1));
+    assert_eq!(h.statuses(&[landed]).await, (json!([null]), 0));
+    execute(&client, &format!("INSERT INTO {source_database}.transactions (signature,slot,slot_idx,tx_signatures,tx_account_keys,tx_num_required_signatures,meta_status_ok) VALUES (toFixedString('late-250',64),250,0,[toFixedString('late-250',64)],[toFixedString('address',32)],1,1)")).await;
+    let disk_tip = h.head_tip + 2;
+    cache
+        .inner
+        .coverage
+        .write()
+        .unwrap()
+        .insert_range(110, disk_tip);
+    for tip in [disk_tip - 1, disk_tip] {
+        let (value, primary) = h.statuses(&[landed]).await;
+        assert_eq!(h.head_tip, tip);
+        assert_eq!((value[0]["slot"].as_u64(), primary), (Some(250), 1));
+    }
+    for slot in 110..=disk_tip {
+        cache.inner.coverage.write().unwrap().remove(slot);
+    }
 
     // An unhealthy head (disconnected, or its tip too old) proves nothing newer.
     h.head.coverage.write().unwrap().disconnect();

@@ -322,7 +322,6 @@ impl ReadQuery {
         }
     }
 
-    #[cfg(feature = "disk-cache")]
     pub(crate) fn fetch_bytes(mut self, format: impl AsRef<str>) -> Result<ReadBytesCursor> {
         match Self::protected_query(self.query).fetch_bytes(format) {
             Ok(cursor) => {
@@ -414,15 +413,24 @@ impl<T: RowOwned + RowRead> ReadCursor<T> {
     }
 }
 
-#[cfg(feature = "disk-cache")]
 pub(crate) struct ReadBytesCursor {
     cursor: Option<clickhouse::query::BytesCursor>,
     guard: Option<DisconnectGuard>,
     deadline: Instant,
 }
 
-#[cfg(feature = "disk-cache")]
 impl ReadBytesCursor {
+    pub(crate) fn received_bytes(&self) -> u64 {
+        self.cursor
+            .as_ref()
+            .map_or(0, |cursor| cursor.received_bytes())
+    }
+    pub(crate) fn decoded_bytes(&self) -> u64 {
+        self.cursor
+            .as_ref()
+            .map_or(0, |cursor| cursor.decoded_bytes())
+    }
+
     pub(crate) async fn next(&mut self) -> Result<Option<axum::body::Bytes>> {
         let Some(cursor) = self.cursor.as_mut() else {
             return Err(Error::BadResponse("read cursor already failed".into()));

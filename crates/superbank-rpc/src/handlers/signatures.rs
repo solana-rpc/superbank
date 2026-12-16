@@ -513,7 +513,7 @@ impl HistoryAbsence {
 /// The head's finalized tip when its stream is connected, the tip moved recently, and
 /// at least one parent edge below it is verified.
 #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
-fn trusted_head_finalized_tip(state: &AppState) -> Option<u64> {
+pub(crate) fn trusted_head_finalized_tip(state: &AppState) -> Option<u64> {
     let head = state.head_cache.as_ref()?;
     let proof = head.coverage.read().expect("head coverage lock").snapshot(
         0,
@@ -535,11 +535,19 @@ fn trusted_head_finalized_tip(state: &AppState) -> Option<u64> {
 /// this process happened to read (`latest_slot_cache`), a lower bound of the primary's
 /// tip that may be stale or unset; a primary known to be further ahead disables the skip.
 #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
-fn head_extends_disk(state: &AppState, tip_before_lookup: Option<u64>, disk_tip: u64) -> bool {
+pub(crate) fn head_extends_disk(
+    state: &AppState,
+    tip_before_lookup: Option<u64>,
+    disk_tip: u64,
+) -> bool {
     let (Some(head), Some(lookup_tip)) = (state.head_cache.as_ref(), tip_before_lookup) else {
         return false;
     };
-    let start = disk_tip.saturating_add(1);
+    // The disk follows the primary, so a disk tip at or ahead of the head cannot prove absence.
+    if disk_tip >= lookup_tip {
+        return false;
+    }
+    let start = disk_tip + 1;
     // Retention only rises, so the lookup also still held this slot.
     if start < head.min_retained_slot() {
         return false;
@@ -2089,7 +2097,8 @@ mod history_tests {
         finalize(&head, 110..=112, std::time::Instant::now());
         assert!(extends(&state, 109));
         assert!(extends(&state, 111));
-        assert!(extends(&state, 115), "disk ahead of the head tip");
+        assert!(!extends(&state, 112), "disk at the head tip");
+        assert!(!extends(&state, 115), "disk ahead of the head tip");
         assert!(!extends(&state, 108), "slot 109 is in neither tier");
 
         // The head no longer retains the slot after the disk tip.

@@ -169,6 +169,7 @@ fi
         "Cargo.lock",
         "rust-toolchain.toml",
         "crates",
+        "third_party",
     ],
 )
 

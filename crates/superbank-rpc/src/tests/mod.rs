@@ -5,10 +5,14 @@
 
 mod agave44_transaction;
 mod backend_admission;
+mod base58_encode;
+#[cfg(unix)]
+mod base58_response_bench;
 mod block_ranges;
 mod cache_refresh;
 #[cfg(feature = "grpc-head-cache")]
 mod get_block_request_shape;
+mod get_block_rewards_size;
 mod get_transaction_inline_hydration;
 mod latest_slot;
 #[cfg(feature = "disk-cache")]
@@ -76,6 +80,7 @@ use crate::hydration::{
     hydrate_block_record, hydrate_transaction_record, parse_instruction_error_display,
     parse_transaction_error_display,
 };
+use crate::hydration_admission::{HydrationAdmission, HydrationLimits};
 use crate::metrics;
 use crate::request_filter::RpcParameterFilterSet;
 use crate::rpc::json_rpc_error_response;
@@ -190,13 +195,15 @@ fn test_state_with_token_owner_activity_available(available: bool) -> Arc<AppSta
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         #[cfg(feature = "grpc-head-cache")]
         head_cache: None,
         #[cfg(feature = "grpc-head-cache")]
@@ -305,13 +312,15 @@ pub(crate) fn test_state_with_clickhouse_url(clickhouse_url: &str) -> Arc<AppSta
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         #[cfg(feature = "grpc-head-cache")]
         head_cache: None,
         #[cfg(feature = "grpc-head-cache")]
@@ -374,13 +383,15 @@ async fn test_state_with_clickhouse_cached_signature_slot(
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         #[cfg(feature = "grpc-head-cache")]
         head_cache: None,
         #[cfg(feature = "grpc-head-cache")]
@@ -435,13 +446,15 @@ fn test_state_with_head_cache(head_cache: Arc<HeadCache>) -> Arc<AppState> {
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         head_cache: Some(head_cache),
         recent_block_responses: crate::recent_block_responses::RecentBlockResponses::new(0),
         #[cfg(feature = "disk-cache")]
@@ -497,13 +510,15 @@ fn test_state_with_head_cache_and_clickhouse_url(
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         head_cache: Some(head_cache),
         recent_block_responses: crate::recent_block_responses::RecentBlockResponses::new(0),
         #[cfg(feature = "disk-cache")]
@@ -566,13 +581,15 @@ async fn test_state_with_head_cache_and_cached_signature_slot(
         emit_http_errors: false,
         epoch_schedule: EpochSchedule::without_warmup(),
         metrics_header_capture: Default::default(),
-        hydration_sem: Arc::new(Semaphore::new(8)),
+        hydration: HydrationAdmission::new(HydrationLimits::shared(8)),
         get_block_hydration_parallelism: 4,
         get_transaction_inline_hydration_max_bytes: 0,
         get_block_response_cache_share_confirmed: true,
+        get_block_queue: Default::default(),
         block_response_cache: BlockResponseCache::new(0),
         get_transaction_primary_cache: PrimaryTransactionCache::disabled(),
         status_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
+        transaction_history_cache: crate::status_history_cache::StatusHistoryCache::disabled(),
         head_cache: Some(head_cache),
         recent_block_responses: crate::recent_block_responses::RecentBlockResponses::new(0),
         #[cfg(feature = "disk-cache")]
@@ -5323,10 +5340,17 @@ async fn handle_json_rpc_omits_disabled_header_labels_when_capture_off() {
         rpc_requests_without_header_labels,
         "metrics output should omit disabled request header labels: {text}"
     );
-    assert!(
-        !text.contains("=\"disabled\""),
-        "metrics output unexpectedly contains disabled label values: {text}"
-    );
+    for label in [
+        "x_endpoint",
+        "x_rpc_node",
+        "x_subscription_id",
+        "x_account_id",
+    ] {
+        assert!(
+            !text.contains(&format!("{label}=\"disabled\"")),
+            "metrics output unexpectedly contains disabled label values: {text}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -8320,7 +8344,13 @@ mod get_block_footer;
 #[cfg(feature = "grpc-head-cache")]
 mod get_block_head_proof;
 #[cfg(feature = "grpc-head-cache")]
+mod get_block_queue;
+#[cfg(feature = "grpc-head-cache")]
 mod get_block_recent_store;
+#[cfg(feature = "grpc-head-cache")]
+mod get_block_slot_age;
+#[cfg(feature = "grpc-head-cache")]
+mod hydration_classes;
 #[cfg(feature = "disk-cache")]
 mod gsfa_race {
     //! getSignaturesForAddress races the local page against the primary's full page.

@@ -7,6 +7,7 @@ use std::fmt;
 use std::future::Future;
 #[cfg(feature = "grpc-head-cache")]
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use axum::http::{StatusCode, header};
@@ -23,6 +24,8 @@ use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::registry::Registry;
 use prometheus_client_derive_encode::EncodeLabelSet;
 use tracing::warn;
+
+use crate::hydration_admission::HydrationAdmission;
 
 /// Global metrics registry and collectors used by the RPC service.
 pub static METRICS: Lazy<Metrics> = Lazy::new(Metrics::new);
@@ -92,6 +95,12 @@ struct DisconnectOutcomeLabels {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct GetBlockNotFoundLabels {
     reason: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct GetBlockQueueRejectLabels {
+    reason: &'static str,
+    stage: &'static str,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
@@ -726,8 +735,37 @@ struct RecentStoreEvictionLabels {
 
 #[cfg(feature = "grpc-head-cache")]
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct PrebuildEventAgeLabels {
+    stage: &'static str,
+}
+
+#[cfg(feature = "grpc-head-cache")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct HeadCacheCommitmentWaitLabels {
     outcome: &'static str,
+}
+
+#[cfg(feature = "grpc-head-cache")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct HeadCacheResumeLabels {
+    outcome: &'static str,
+}
+
+#[cfg(feature = "grpc-head-cache")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct HeadCacheResumeSlotLabels {
+    kind: &'static str,
+}
+
+/// From a quick replay to a rebuild of several hundred slots.
+#[cfg(feature = "grpc-head-cache")]
+const RECONNECT_USABLE_BUCKETS: [f64; 13] = [
+    0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+];
+
+#[cfg(feature = "grpc-head-cache")]
+fn reconnect_usable_histogram() -> Histogram {
+    Histogram::new(RECONNECT_USABLE_BUCKETS)
 }
 
 #[cfg(feature = "grpc-streaming")]
@@ -784,9 +822,13 @@ pub struct Metrics {
     #[cfg(feature = "disk-cache")]
     transactions_for_address_block_time_slot_bounds: Family<OperationOutcomeLabels, Counter>,
     signature_status_history_cache: Family<OperationOutcomeLabels, Counter>,
+    get_transaction_history_cache: Family<OperationOutcomeLabels, Counter>,
     get_block_response_cache_entries: Gauge,
     get_block_response_cache_weighted_bytes: Gauge,
     get_block_response_cache_max_bytes: Gauge,
+    get_block_queue_rejections: Family<GetBlockQueueRejectLabels, Counter>,
+    get_block_queue_pending: Gauge,
+    get_block_queue_pending_bytes: Gauge,
     get_transaction_primary_cache_access: Family<OperationOutcomeLabels, Counter>,
     get_transaction_primary_cache_entries: Gauge,
     get_transaction_primary_cache_weighted_bytes: Gauge,
@@ -856,6 +898,12 @@ pub struct Metrics {
     #[cfg(feature = "grpc-head-cache")]
     get_block_recent_store_evictions: Family<RecentStoreEvictionLabels, Counter>,
     #[cfg(feature = "grpc-head-cache")]
+    get_block_prebuild_queue_depth: Gauge,
+    #[cfg(feature = "grpc-head-cache")]
+    get_block_prebuild_queue_drops: Family<RecentStoreEvictionLabels, Counter>,
+    #[cfg(feature = "grpc-head-cache")]
+    get_block_prebuild_event_age_seconds: Family<PrebuildEventAgeLabels, Histogram>,
+    #[cfg(feature = "grpc-head-cache")]
     get_block_recent_store_entries: Gauge,
     #[cfg(feature = "grpc-head-cache")]
     get_block_recent_store_resident_bytes: Gauge,
@@ -865,6 +913,12 @@ pub struct Metrics {
     head_cache_commitment_waits: Family<HeadCacheCommitmentWaitLabels, Counter>,
     #[cfg(feature = "grpc-head-cache")]
     head_cache_commitment_wait_seconds: Family<HeadCacheCommitmentWaitLabels, Histogram>,
+    #[cfg(feature = "grpc-head-cache")]
+    head_cache_resume_outcomes: Family<HeadCacheResumeLabels, Counter>,
+    #[cfg(feature = "grpc-head-cache")]
+    head_cache_resume_slots: Family<HeadCacheResumeSlotLabels, Counter>,
+    #[cfg(feature = "grpc-head-cache")]
+    head_cache_reconnect_usable_seconds: Family<HeadCacheResumeLabels, Histogram>,
 
     #[cfg(feature = "grpc-streaming")]
     superbank_grpc_stream_requests_total: Family<SuperbankGrpcMethodLabels, Counter>,
@@ -953,7 +1007,14 @@ pub struct Metrics {
     get_transaction_primary_slot_age_skipped_total: Family<SlotAgeSkipLabels, Counter>,
     get_transaction_not_found: Family<GetTransactionNotFoundLabels, Counter>,
     get_block_request_shape_total: Family<GetBlockRequestShapeLabels, Counter>,
+    get_block_slot_age: Family<GetBlockSlotAgeLabels, Histogram>,
+    get_block_slot_age_skipped_total: Family<SlotAgeSkipLabels, Counter>,
     hydration_permit_wait_seconds: Family<HydrationPermitLabels, Histogram>,
+    hydration_permit_waiters: Family<HydrationPermitLabels, Gauge>,
+    hydration_permits_limit: Gauge,
+    hydration_permits_in_use: Gauge,
+    /// The shared hydration permits, read at scrape time for `hydration_permits_in_use`.
+    hydration_admission: OnceLock<HydrationAdmission>,
 }
 
 impl Metrics {
@@ -997,9 +1058,13 @@ impl Metrics {
         #[cfg(feature = "disk-cache")]
         let transactions_for_address_block_time_slot_bounds = Family::default();
         let signature_status_history_cache = Family::default();
+        let get_transaction_history_cache = Family::default();
         let get_block_response_cache_entries = Gauge::default();
         let get_block_response_cache_weighted_bytes = Gauge::default();
         let get_block_response_cache_max_bytes = Gauge::default();
+        let get_block_queue_rejections = Family::default();
+        let get_block_queue_pending = Gauge::default();
+        let get_block_queue_pending_bytes = Gauge::default();
         let get_transaction_primary_cache_access = Family::default();
         let get_transaction_primary_cache_entries = Gauge::default();
         let get_transaction_primary_cache_weighted_bytes = Gauge::default();
@@ -1072,6 +1137,13 @@ impl Metrics {
         #[cfg(feature = "grpc-head-cache")]
         let get_block_recent_store_evictions = Family::default();
         #[cfg(feature = "grpc-head-cache")]
+        let get_block_prebuild_queue_depth = Gauge::default();
+        #[cfg(feature = "grpc-head-cache")]
+        let get_block_prebuild_queue_drops = Family::default();
+        #[cfg(feature = "grpc-head-cache")]
+        let get_block_prebuild_event_age_seconds =
+            Family::new_with_constructor(latency_histogram as fn() -> Histogram);
+        #[cfg(feature = "grpc-head-cache")]
         let get_block_recent_store_entries = Gauge::default();
         #[cfg(feature = "grpc-head-cache")]
         let get_block_recent_store_resident_bytes = Gauge::default();
@@ -1082,6 +1154,13 @@ impl Metrics {
         #[cfg(feature = "grpc-head-cache")]
         let head_cache_commitment_wait_seconds =
             Family::new_with_constructor(serving_latency_histogram as fn() -> Histogram);
+        #[cfg(feature = "grpc-head-cache")]
+        let head_cache_resume_outcomes = Family::default();
+        #[cfg(feature = "grpc-head-cache")]
+        let head_cache_resume_slots = Family::default();
+        #[cfg(feature = "grpc-head-cache")]
+        let head_cache_reconnect_usable_seconds =
+            Family::new_with_constructor(reconnect_usable_histogram as fn() -> Histogram);
 
         #[cfg(feature = "grpc-streaming")]
         let superbank_grpc_stream_requests_total = Family::default();
@@ -1296,6 +1375,11 @@ impl Metrics {
             signature_status_history_cache.clone(),
         );
         registry.register(
+            "rpc_get_transaction_history_cache",
+            "getTransaction absence cache outcomes (per unpinned request)",
+            get_transaction_history_cache.clone(),
+        );
+        registry.register(
             "get_block_response_cache_access",
             "getBlock serialized-response cache access outcomes",
             get_block_response_cache_access.clone(),
@@ -1325,6 +1409,21 @@ impl Metrics {
             "get_block_response_cache_max_bytes",
             "Configured serialized getBlock response cache byte budget",
             get_block_response_cache_max_bytes.clone(),
+        );
+        registry.register(
+            "get_block_queue_rejections",
+            "getBlock work shed by the getBlock queue, by limit and by where it was shed",
+            get_block_queue_rejections.clone(),
+        );
+        registry.register(
+            "get_block_queue_pending",
+            "getBlock builds that load or hold a payload and wait for a hydration permit",
+            get_block_queue_pending.clone(),
+        );
+        registry.register(
+            "get_block_queue_pending_bytes",
+            "Approximate payload bytes that pending getBlock builds hold",
+            get_block_queue_pending_bytes.clone(),
         );
         registry.register(
             "get_transaction_primary_cache_access",
@@ -1550,6 +1649,21 @@ impl Metrics {
                 get_block_recent_store_evictions.clone(),
             );
             registry.register(
+                "get_block_prebuild_queue_depth",
+                "Recent getBlock prebuilds that wait for a permit",
+                get_block_prebuild_queue_depth.clone(),
+            );
+            registry.register(
+                "get_block_prebuild_queue_drops",
+                "Queued recent getBlock prebuilds removed before a permit, by reason",
+                get_block_prebuild_queue_drops.clone(),
+            );
+            registry.register(
+                "get_block_prebuild_event_age_seconds",
+                "Age of the confirmed head event when the store task receives it and when its prebuild gets a permit",
+                get_block_prebuild_event_age_seconds.clone(),
+            );
+            registry.register(
                 "get_block_recent_store_entries",
                 "Serialized results held by the recent getBlock store",
                 get_block_recent_store_entries.clone(),
@@ -1573,6 +1687,21 @@ impl Metrics {
                 "head_cache_commitment_wait_seconds",
                 "Time getTransaction waited for a head signature to reach the requested commitment",
                 head_cache_commitment_wait_seconds.clone(),
+            );
+            registry.register(
+                "head_cache_resume_outcomes",
+                "gRPC head cache reconnects by resume outcome",
+                head_cache_resume_outcomes.clone(),
+            );
+            registry.register(
+                "head_cache_resume_slots",
+                "Finalized slots held across a gRPC head cache reconnect, by kept or dropped",
+                head_cache_resume_slots.clone(),
+            );
+            registry.register(
+                "head_cache_reconnect_usable_seconds",
+                "Time from a gRPC head cache resubscribe to a trusted finalized tip, by resume outcome",
+                head_cache_reconnect_usable_seconds.clone(),
             );
         }
 
@@ -1832,12 +1961,43 @@ impl Metrics {
             "Parsed getBlock requests by response-shaping options and the tier that served them",
             get_block_request_shape_total.clone(),
         );
+        let get_block_slot_age =
+            Family::new_with_constructor(get_block_slot_age_histogram as fn() -> Histogram);
+        registry.register(
+            "rpc_get_block_slot_age_slots",
+            "Head tip minus requested slot of getBlock requests by the tier that took them, including timed-out requests",
+            get_block_slot_age.clone(),
+        );
+        let get_block_slot_age_skipped_total = Family::<SlotAgeSkipLabels, Counter>::default();
+        registry.register(
+            "rpc_get_block_slot_age_skipped",
+            "getBlock requests not recorded in the slot-age histogram, by reason",
+            get_block_slot_age_skipped_total.clone(),
+        );
         let hydration_permit_wait_seconds =
             Family::new_with_constructor(serving_latency_histogram as fn() -> Histogram);
         registry.register(
             "hydration_permit_wait_seconds",
             "Wait for a HYDRATION_CPU_CONCURRENCY permit by method, including cancelled waits",
             hydration_permit_wait_seconds.clone(),
+        );
+        let hydration_permit_waiters = Family::<HydrationPermitLabels, Gauge>::default();
+        registry.register(
+            "hydration_permit_waiters",
+            "Requests waiting for a HYDRATION_CPU_CONCURRENCY permit, by method",
+            hydration_permit_waiters.clone(),
+        );
+        let hydration_permits_limit = Gauge::default();
+        registry.register(
+            "hydration_permits_limit",
+            "HYDRATION_CPU_CONCURRENCY permits in the shared hydration pool",
+            hydration_permits_limit.clone(),
+        );
+        let hydration_permits_in_use = Gauge::default();
+        registry.register(
+            "hydration_permits_in_use",
+            "HYDRATION_CPU_CONCURRENCY permits held at scrape time, across all methods",
+            hydration_permits_in_use.clone(),
         );
 
         // Register process metrics to expose basic runtime health info (CPU, memory).
@@ -1878,9 +2038,13 @@ impl Metrics {
             #[cfg(feature = "disk-cache")]
             transactions_for_address_block_time_slot_bounds,
             signature_status_history_cache,
+            get_transaction_history_cache,
             get_block_response_cache_entries,
             get_block_response_cache_weighted_bytes,
             get_block_response_cache_max_bytes,
+            get_block_queue_rejections,
+            get_block_queue_pending,
+            get_block_queue_pending_bytes,
             get_transaction_primary_cache_access,
             get_transaction_primary_cache_entries,
             get_transaction_primary_cache_weighted_bytes,
@@ -1946,6 +2110,12 @@ impl Metrics {
             #[cfg(feature = "grpc-head-cache")]
             get_block_recent_store_evictions,
             #[cfg(feature = "grpc-head-cache")]
+            get_block_prebuild_queue_depth,
+            #[cfg(feature = "grpc-head-cache")]
+            get_block_prebuild_queue_drops,
+            #[cfg(feature = "grpc-head-cache")]
+            get_block_prebuild_event_age_seconds,
+            #[cfg(feature = "grpc-head-cache")]
             get_block_recent_store_entries,
             #[cfg(feature = "grpc-head-cache")]
             get_block_recent_store_resident_bytes,
@@ -1955,6 +2125,12 @@ impl Metrics {
             head_cache_commitment_waits,
             #[cfg(feature = "grpc-head-cache")]
             head_cache_commitment_wait_seconds,
+            #[cfg(feature = "grpc-head-cache")]
+            head_cache_resume_outcomes,
+            #[cfg(feature = "grpc-head-cache")]
+            head_cache_resume_slots,
+            #[cfg(feature = "grpc-head-cache")]
+            head_cache_reconnect_usable_seconds,
             #[cfg(feature = "grpc-streaming")]
             superbank_grpc_stream_requests_total,
             #[cfg(feature = "grpc-streaming")]
@@ -2041,7 +2217,13 @@ impl Metrics {
             get_transaction_primary_slot_age_skipped_total,
             get_transaction_not_found,
             get_block_request_shape_total,
+            get_block_slot_age,
+            get_block_slot_age_skipped_total,
             hydration_permit_wait_seconds,
+            hydration_permit_waiters,
+            hydration_permits_limit,
+            hydration_permits_in_use,
+            hydration_admission: OnceLock::new(),
         }
     }
 
@@ -2290,6 +2472,17 @@ impl Metrics {
             .inc_by(count);
     }
 
+    #[cfg_attr(
+        not(all(feature = "disk-cache", feature = "grpc-head-cache")),
+        allow(dead_code)
+    )]
+    pub fn get_transaction_history_cache(&self, outcome: &'static str) {
+        let labels = Self::current_operation_outcome_labels("get_transaction", outcome);
+        self.get_transaction_history_cache
+            .get_or_create(&labels)
+            .inc();
+    }
+
     pub fn get_block_response_cache_access(&self, outcome: &'static str) {
         let labels = Self::current_operation_outcome_labels("get_block", outcome);
         self.get_block_response_cache_access
@@ -2517,10 +2710,27 @@ impl Metrics {
     }
 
     pub fn export(&self) -> Result<Vec<u8>, String> {
+        self.refresh_hydration_permits_in_use();
         let mut buffer = String::new();
         encode(&mut buffer, &self.registry)
             .map_err(|e| format!("failed to encode metrics: {e}"))?;
         Ok(buffer.into_bytes())
+    }
+
+    fn watch_hydration_permits(&self, hydration: HydrationAdmission) {
+        let limit = hydration.limits().total;
+        if self.hydration_admission.set(hydration).is_ok() {
+            self.hydration_permits_limit
+                .set(i64::try_from(limit).unwrap_or(i64::MAX));
+        }
+    }
+
+    /// Reads the permits in use from the pool, so requests pay nothing for the gauge.
+    fn refresh_hydration_permits_in_use(&self) {
+        if let Some(hydration) = self.hydration_admission.get() {
+            self.hydration_permits_in_use
+                .set(i64::try_from(hydration.in_use()).unwrap_or(i64::MAX));
+        }
     }
 
     #[cfg(feature = "grpc-head-cache")]
@@ -2706,6 +2916,22 @@ pub(crate) fn clickhouse_timeout_for(operation: &str, target: &'static str) {
     metrics.clickhouse_timeout(operation, target);
 }
 
+/// Timeouts counted for `operation` against `target` outside any request context.
+#[cfg(test)]
+pub(crate) fn clickhouse_timeout_count(operation: &str, target: &'static str) -> u64 {
+    metrics()
+        .clickhouse_timeouts
+        .get_or_create(&OperationTargetLabels {
+            operation: operation.to_string(),
+            target,
+            x_endpoint: None,
+            x_rpc_node: None,
+            x_subscription_id: None,
+            x_account_id: None,
+        })
+        .get()
+}
+
 pub(crate) fn clickhouse_query_cache_classified(operation: &str, eligible: bool) {
     let metrics = metrics();
     metrics.clickhouse_query_cache_classified(operation, eligible);
@@ -2799,6 +3025,14 @@ pub(crate) fn signature_status_history_cache(outcome: &'static str, count: u64) 
     }
 }
 
+#[cfg_attr(
+    not(all(feature = "disk-cache", feature = "grpc-head-cache")),
+    allow(dead_code)
+)]
+pub(crate) fn get_transaction_history_cache(outcome: &'static str) {
+    metrics().get_transaction_history_cache(outcome);
+}
+
 pub(crate) fn get_block_response_cache_access(outcome: &'static str) {
     let metrics = metrics();
     metrics.get_block_response_cache_access(outcome);
@@ -2818,6 +3052,31 @@ pub(crate) fn transactions_for_address_block_time_slot_bounds(outcome: &'static 
 pub(crate) fn get_block_response_cache_state(entries: u64, bytes: u64, max_bytes: u64) {
     let metrics = metrics();
     metrics.get_block_response_cache_state(entries, bytes, max_bytes);
+}
+
+/// Only static labels, so captured request headers never multiply the series.
+pub(crate) fn get_block_queue_rejection(reason: &'static str, stage: &'static str) {
+    metrics()
+        .get_block_queue_rejections
+        .get_or_create(&GetBlockQueueRejectLabels { reason, stage })
+        .inc();
+}
+
+pub(crate) fn get_block_queue_pending(count_delta: i64, bytes_delta: i64) {
+    let metrics = metrics();
+    metrics.get_block_queue_pending.inc_by(count_delta);
+    metrics.get_block_queue_pending_bytes.inc_by(bytes_delta);
+}
+
+#[cfg(test)]
+pub(crate) fn get_block_queue_rejection_count_for_tests(
+    reason: &'static str,
+    stage: &'static str,
+) -> u64 {
+    metrics()
+        .get_block_queue_rejections
+        .get_or_create(&GetBlockQueueRejectLabels { reason, stage })
+        .get()
 }
 
 pub(crate) fn get_transaction_primary_cache_access(outcome: &'static str) {
@@ -3013,6 +3272,51 @@ pub(crate) fn head_cache_commitment_waits_count(outcome: &'static str) -> u64 {
 }
 
 #[cfg(feature = "grpc-head-cache")]
+pub(crate) fn head_cache_resume_outcome(outcome: &'static str) {
+    metrics()
+        .head_cache_resume_outcomes
+        .get_or_create(&HeadCacheResumeLabels { outcome })
+        .inc();
+}
+
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn head_cache_resume_outcome_count(outcome: &'static str) -> u64 {
+    metrics()
+        .head_cache_resume_outcomes
+        .get_or_create(&HeadCacheResumeLabels { outcome })
+        .get()
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn head_cache_resume_slots(kept: usize, dropped: usize) {
+    let metrics = metrics();
+    for (kind, slots) in [("kept", kept), ("dropped", dropped)] {
+        if slots > 0 {
+            metrics
+                .head_cache_resume_slots
+                .get_or_create(&HeadCacheResumeSlotLabels { kind })
+                .inc_by(slots as u64);
+        }
+    }
+}
+
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn head_cache_resume_slots_count(kind: &'static str) -> u64 {
+    metrics()
+        .head_cache_resume_slots
+        .get_or_create(&HeadCacheResumeSlotLabels { kind })
+        .get()
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn head_cache_reconnect_usable(outcome: &'static str, seconds: f64) {
+    metrics()
+        .head_cache_reconnect_usable_seconds
+        .get_or_create(&HeadCacheResumeLabels { outcome })
+        .observe(seconds);
+}
+
+#[cfg(feature = "grpc-head-cache")]
 pub(crate) fn get_block_recent_store_request(outcome: &'static str) {
     metrics()
         .get_block_recent_store_requests
@@ -3026,6 +3330,46 @@ pub(crate) fn get_block_recent_store_prebuild(outcome: &'static str) {
         .get_block_recent_store_prebuilds
         .get_or_create(&RecentStoreOutcomeLabels { outcome })
         .inc();
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn get_block_recent_store_prebuilds(outcome: &'static str, count: u64) {
+    metrics()
+        .get_block_recent_store_prebuilds
+        .get_or_create(&RecentStoreOutcomeLabels { outcome })
+        .inc_by(count);
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn get_block_prebuild_queue_depth(entries: usize) {
+    metrics()
+        .get_block_prebuild_queue_depth
+        .set(clamp_i64_usize(entries));
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn get_block_prebuild_queue_drops(reason: &'static str, count: u64) {
+    metrics()
+        .get_block_prebuild_queue_drops
+        .get_or_create(&RecentStoreEvictionLabels { reason })
+        .inc_by(count);
+}
+
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn get_block_prebuild_queue_drops_count(reason: &'static str) -> u64 {
+    metrics()
+        .get_block_prebuild_queue_drops
+        .get_or_create(&RecentStoreEvictionLabels { reason })
+        .get()
+}
+
+/// `stage` is `received` or `permit`.
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn get_block_prebuild_event_age(stage: &'static str, age: std::time::Duration) {
+    metrics()
+        .get_block_prebuild_event_age_seconds
+        .get_or_create(&PrebuildEventAgeLabels { stage })
+        .observe(age.as_secs_f64());
 }
 
 #[cfg(all(feature = "grpc-head-cache", test))]
@@ -3544,10 +3888,75 @@ const PRIMARY_SLOT_AGE_BUCKETS: [f64; 19] = [
 
 /// Bounds placed before the primary epoch bounds: 1,000 slots, just past a 600-slot head-cache
 /// window that serves younger hits, then 10 min, 30 min, 1 h, 3 h, 6 h and 12 h at 400 ms slots.
-#[cfg(feature = "disk-cache")]
 const DISK_CACHE_SLOT_AGE_FINE_BUCKETS: [f64; 7] = [
     1_000.0, 1_500.0, 4_500.0, 9_000.0, 27_000.0, 54_000.0, 108_000.0,
 ];
+
+/// getBlock bounds below the disk-cache bounds: 2 slots is a client at the tip, and 32 to 600
+/// slots fall inside a head-cache window.
+const GET_BLOCK_HEAD_SLOT_AGE_BUCKETS: [f64; 7] = [2.0, 8.0, 32.0, 64.0, 150.0, 300.0, 600.0];
+
+fn get_block_slot_age_histogram() -> Histogram {
+    Histogram::new(
+        GET_BLOCK_HEAD_SLOT_AGE_BUCKETS
+            .into_iter()
+            .chain(DISK_CACHE_SLOT_AGE_FINE_BUCKETS)
+            .chain(PRIMARY_SLOT_AGE_BUCKETS),
+    )
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct GetBlockSlotAgeLabels {
+    tier: &'static str,
+}
+
+/// Records how far behind the head tip a getBlock request is, in slots, under the tier that
+/// took it.
+pub(crate) fn get_block_slot_age(tier: &'static str, slots: u64) {
+    metrics()
+        .get_block_slot_age
+        .get_or_create(&GetBlockSlotAgeLabels { tier })
+        .observe(slots as f64);
+}
+
+/// Counts a getBlock request left out of the slot-age histogram because no usable tip was
+/// cached (`no_tip`, `stale_tip`).
+pub(crate) fn get_block_slot_age_skipped(reason: &'static str) {
+    metrics()
+        .get_block_slot_age_skipped_total
+        .get_or_create(&SlotAgeSkipLabels { reason })
+        .inc();
+}
+
+/// Requests of `tier` with an age above bound `above` and at most bound `upto`, from one export.
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn get_block_slot_age_between_for_tests(
+    tier: &'static str,
+    above: &str,
+    upto: &str,
+) -> u64 {
+    let exported =
+        String::from_utf8(metrics().export().expect("metrics export")).expect("metrics are UTF-8");
+    let tier = format!("tier=\"{tier}\"");
+    let bucket = |le: &str| {
+        let le = format!("le=\"{le}\"");
+        exported
+            .lines()
+            .filter(|line| line.starts_with("superbank_rpc_get_block_slot_age_slots_bucket{"))
+            .find(|line| line.contains(&tier) && line.contains(&le))
+            .and_then(|line| line.rsplit(' ').next())
+            .map_or(0, |count| count.parse::<u64>().expect("numeric count"))
+    };
+    bucket(upto) - bucket(above)
+}
+
+#[cfg(all(feature = "grpc-head-cache", test))]
+pub(crate) fn get_block_slot_age_skipped_count_for_tests(reason: &'static str) -> u64 {
+    metrics()
+        .get_block_slot_age_skipped_total
+        .get_or_create(&SlotAgeSkipLabels { reason })
+        .get()
+}
 
 /// Records how far behind the finalized tip a getTransaction result served by primary
 /// ClickHouse is, in slots.
@@ -3668,23 +4077,38 @@ struct HydrationPermitLabels {
     method: &'static str,
 }
 
-/// Records one hydration permit wait for `method` when dropped, so cancelled waits count too.
+/// Exports the limit and the permits in use of the shared hydration pool. Only the first call
+/// takes effect.
+pub(crate) fn watch_hydration_permits(hydration: HydrationAdmission) {
+    metrics().watch_hydration_permits(hydration);
+}
+
+/// Counts one hydration permit waiter for `method` and records its wait when dropped, so
+/// cancelled waits count too.
 pub(crate) struct HydrationPermitWait {
     method: &'static str,
     started: Instant,
+    waiters: Gauge,
 }
 
 impl HydrationPermitWait {
     pub(crate) fn start(method: &'static str) -> Self {
+        let waiters = metrics()
+            .hydration_permit_waiters
+            .get_or_create(&HydrationPermitLabels { method })
+            .clone();
+        waiters.inc();
         Self {
             method,
             started: Instant::now(),
+            waiters,
         }
     }
 }
 
 impl Drop for HydrationPermitWait {
     fn drop(&mut self) {
+        self.waiters.dec();
         metrics()
             .hydration_permit_wait_seconds
             .get_or_create(&HydrationPermitLabels {
@@ -3961,5 +4385,96 @@ mod tests {
         assert!(exported.contains(&bucket("27000.0", 1)), "{exported}");
         assert!(exported.contains(&bucket("54000.0", 2)), "{exported}");
         assert!(exported.contains(&format!("{name}_count 2")), "{exported}");
+    }
+
+    #[test]
+    fn get_block_slot_age_adds_head_bounds_to_the_disk_cache_bounds() {
+        let metrics = Metrics::new();
+        let histogram = |tier| {
+            metrics
+                .get_block_slot_age
+                .get_or_create(&GetBlockSlotAgeLabels { tier })
+                .clone()
+        };
+        histogram("head_cache").observe(0.0);
+        histogram("head_cache").observe(700.0);
+        let exported = String::from_utf8(metrics.export().expect("metrics export"))
+            .expect("metrics are UTF-8");
+        let name = "superbank_rpc_get_block_slot_age_slots";
+        let expected: Vec<f64> = GET_BLOCK_HEAD_SLOT_AGE_BUCKETS
+            .into_iter()
+            .chain(DISK_CACHE_SLOT_AGE_FINE_BUCKETS)
+            .chain(PRIMARY_SLOT_AGE_BUCKETS)
+            .collect();
+        assert_eq!(exported_buckets(&exported, name), expected);
+        let bucket = |le: &str| {
+            exported
+                .lines()
+                .find(|line| {
+                    line.starts_with(&format!("{name}_bucket{{"))
+                        && line.contains("tier=\"head_cache\"")
+                        && line.contains(&format!("le=\"{le}\""))
+                })
+                .and_then(|line| line.rsplit(' ').next())
+                .unwrap_or_else(|| panic!("no {le} bucket: {exported}"))
+                .to_string()
+        };
+        assert_eq!(bucket("2.0"), "1");
+        assert_eq!(bucket("600.0"), "1");
+        assert_eq!(bucket("1000.0"), "2");
+    }
+
+    #[test]
+    fn hydration_permits_in_use_are_read_at_scrape_time() {
+        use crate::hydration_admission::{HydrationClass, HydrationLimits};
+        let metrics = Metrics::new();
+        let in_use = |metrics: &Metrics| {
+            let exported = String::from_utf8(metrics.export().expect("metrics export"))
+                .expect("metrics are UTF-8");
+            let value = |name: &str| {
+                exported
+                    .lines()
+                    .find_map(|line| line.strip_prefix(&format!("{name} ")))
+                    .map(str::to_string)
+            };
+            (
+                value("superbank_hydration_permits_limit"),
+                value("superbank_hydration_permits_in_use"),
+            )
+        };
+        assert_eq!(in_use(&metrics), (Some("0".into()), Some("0".into())));
+
+        let hydration = HydrationAdmission::new(HydrationLimits::shared(4));
+        metrics.watch_hydration_permits(hydration.clone());
+        let held: Vec<_> = (0..3)
+            .map(|_| hydration.try_acquire(HydrationClass::Block))
+            .collect();
+        assert!(held.iter().all(Option::is_some));
+        assert_eq!(in_use(&metrics), (Some("4".into()), Some("3".into())));
+        drop(held);
+        assert_eq!(in_use(&metrics), (Some("4".into()), Some("0".into())));
+
+        // Only the first pool is watched.
+        metrics.watch_hydration_permits(HydrationAdmission::new(HydrationLimits::shared(9)));
+        assert_eq!(in_use(&metrics), (Some("4".into()), Some("0".into())));
+    }
+
+    #[test]
+    fn hydration_permit_waiters_count_open_waits() {
+        // No other test waits under this method label.
+        let method = "hydrationWaiterTest";
+        let waiters = || {
+            metrics()
+                .hydration_permit_waiters
+                .get_or_create(&HydrationPermitLabels { method })
+                .get()
+        };
+        let first = HydrationPermitWait::start(method);
+        let second = HydrationPermitWait::start(method);
+        assert_eq!(waiters(), 2);
+        drop(first);
+        assert_eq!(waiters(), 1);
+        drop(second);
+        assert_eq!(waiters(), 0);
     }
 }

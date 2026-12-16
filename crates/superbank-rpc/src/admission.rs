@@ -2,6 +2,9 @@
 //! Request admission. The global limit bounds in-flight HTTP requests per route. The optional
 //! backend limit bounds JSON-RPC calls that read source ClickHouse, keyed on request class.
 
+pub(crate) mod deadline;
+pub(crate) mod get_block_queue;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
