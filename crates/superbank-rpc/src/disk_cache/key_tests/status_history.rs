@@ -237,6 +237,26 @@ async fn status_history_cache_clickhouse_integration() {
     let (value, primary) = h.statuses(&only_absent).await;
     assert_eq!((value, primary), (json!([null, null]), 0));
 
+    let landed = named_signature("late", 250);
+    assert_eq!(h.statuses(&[landed]).await, (json!([null]), 1));
+    assert_eq!(h.statuses(&[landed]).await, (json!([null]), 0));
+    execute(&client, &format!("INSERT INTO {source_database}.transactions (signature,slot,slot_idx,tx_signatures,tx_account_keys,tx_num_required_signatures,meta_status_ok) VALUES (toFixedString('late-250',64),250,0,[toFixedString('late-250',64)],[toFixedString('address',32)],1,1)")).await;
+    let disk_tip = h.head_tip + 2;
+    cache
+        .inner
+        .coverage
+        .write()
+        .unwrap()
+        .insert_range(110, disk_tip);
+    for tip in [disk_tip - 1, disk_tip] {
+        let (value, primary) = h.statuses(&[landed]).await;
+        assert_eq!(h.head_tip, tip);
+        assert_eq!((value[0]["slot"].as_u64(), primary), (Some(250), 1));
+    }
+    for slot in 110..=disk_tip {
+        cache.inner.coverage.write().unwrap().remove(slot);
+    }
+
     // An unhealthy head (disconnected, or its tip too old) proves nothing newer.
     h.head.coverage.write().unwrap().disconnect();
     let before = status_queries(&h.client, &source_database).await;

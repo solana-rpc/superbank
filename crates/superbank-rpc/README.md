@@ -295,7 +295,7 @@ disk tip of that read for `SIGNATURE_STATUS_HISTORY_CACHE_TTL_SECS` (default `30
 `300`). A later history request skips the primary for that signature only when all of these hold:
 the head cache does not hold it; the disk read completed within its deadline under an unchanged
 index epoch over one contiguous covered span and did not match it (a row outside coverage never
-counts as absent); the head cache is connected, its finalized tip is fresh, and its
+counts as absent); the head cache is connected, its finalized tip is fresh and strictly above the disk tip, and its
 parent-verified chain covers every slot from the disk tip to that tip; no primary slot this process
 last read is newer than the head's finalized tip taken before its status lookup; and the disk floor has not moved past the remembered tip. The primary history search covers all slots it held when it
 answered, the disk cache is filled from the primary, and newer transactions can land only in the
