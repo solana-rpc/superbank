@@ -176,6 +176,32 @@ pub struct RpcConfig {
     )]
     pub(crate) signature_status_history_cache_ttl_secs: u64,
 
+    /// Signatures whose null primary getTransaction answer is remembered; zero (the
+    /// default) disables the absence cache.
+    #[arg(
+        long,
+        env = "GET_TRANSACTION_HISTORY_CACHE_ENTRIES",
+        default_value_t = 0
+    )]
+    pub(crate) get_transaction_history_cache_entries: u64,
+
+    /// Memory bound for the getTransaction absence cache (bytes; ~384 per entry).
+    #[arg(
+        long,
+        env = "GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES",
+        default_value_t = 64 * 1024 * 1024
+    )]
+    pub(crate) get_transaction_history_cache_max_bytes: u64,
+
+    /// How long a null primary getTransaction answer may skip the primary (seconds, 1-300).
+    #[arg(
+        long,
+        env = "GET_TRANSACTION_HISTORY_CACHE_TTL_SECS",
+        default_value_t = 300,
+        value_parser = clap::value_parser!(u64).range(1..=300)
+    )]
+    pub(crate) get_transaction_history_cache_ttl_secs: u64,
+
     /// Compress JSON-RPC responses when the client advertises gzip support.
     #[arg(long, env = "RPC_RESPONSE_GZIP_ENABLED", default_value_t = false)]
     pub(crate) rpc_response_gzip_enabled: bool,
@@ -1018,6 +1044,26 @@ pub struct RpcConfig {
     pub(crate) disk_cache_gsfa_empty_watermark_max_entries: u64,
 
     #[cfg(feature = "disk-cache")]
+    /// Seconds the serial getSignaturesForAddress path (`GSFA_RACE_PRIMARY=false`) keeps a primary
+    /// page below the coverage floor. 0 disables the cache.
+    #[arg(
+        long,
+        env = "DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS",
+        default_value_t = 600,
+        value_parser = clap::value_parser!(u64).range(0..=86_400)
+    )]
+    pub(crate) disk_cache_gsfa_below_floor_ttl_secs: u64,
+
+    #[cfg(feature = "disk-cache")]
+    /// Byte cap of that below-floor page cache (about 200 bytes per row). 0 disables the cache.
+    #[arg(
+        long,
+        env = "DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES",
+        default_value_t = 64 * 1024 * 1024
+    )]
+    pub(crate) disk_cache_gsfa_below_floor_max_bytes: u64,
+
+    #[cfg(feature = "disk-cache")]
     /// Total partition routing index budget, including build buffers.
     #[arg(long, env = "DISK_CACHE_KEY_INDEX_MAX_MEMORY_BYTES", default_value_t = 4_294_967_296, value_parser = clap::value_parser!(u64).range(67_108_864..))]
     pub(crate) disk_cache_key_index_max_memory_bytes: u64,
@@ -1490,6 +1536,38 @@ mod config_tests {
     }
 
     #[test]
+    fn get_transaction_history_cache_flags() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.get_transaction_history_cache_entries, 0);
+        assert_eq!(
+            cfg.get_transaction_history_cache_max_bytes,
+            64 * 1024 * 1024
+        );
+        assert_eq!(cfg.get_transaction_history_cache_ttl_secs, 300);
+
+        let _entries = EnvVarGuard::set("GET_TRANSACTION_HISTORY_CACHE_ENTRIES", "100000");
+        let _bytes = EnvVarGuard::set("GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES", "1048576");
+        let _ttl = EnvVarGuard::set("GET_TRANSACTION_HISTORY_CACHE_TTL_SECS", "60");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.get_transaction_history_cache_entries, 100_000);
+        assert_eq!(cfg.get_transaction_history_cache_max_bytes, 1_048_576);
+        assert_eq!(cfg.get_transaction_history_cache_ttl_secs, 60);
+
+        for ttl in ["0", "301"] {
+            assert!(
+                RpcConfig::try_parse_from([
+                    "superbank-rpc",
+                    "--get-transaction-history-cache-ttl-secs",
+                    ttl,
+                ])
+                .is_err(),
+                "{ttl}"
+            );
+        }
+    }
+
+    #[test]
     fn backend_admission_defaults_leave_it_off() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let cfg = RpcConfig::parse_from(["superbank-rpc"]);
@@ -1767,6 +1845,29 @@ mod config_tests {
         let cfg = RpcConfig::parse_from(["superbank-rpc"]);
         assert_eq!(cfg.disk_cache_gsfa_empty_watermark_ttl_secs, 600);
         assert_eq!(cfg.disk_cache_gsfa_empty_watermark_max_entries, 5000);
+    }
+
+    #[cfg(feature = "disk-cache")]
+    #[test]
+    fn gsfa_below_floor_defaults_and_env_parses() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.disk_cache_gsfa_below_floor_ttl_secs, 600);
+        assert_eq!(cfg.disk_cache_gsfa_below_floor_max_bytes, 67_108_864);
+
+        let _ttl = EnvVarGuard::set("DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS", "0");
+        let _max = EnvVarGuard::set("DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES", "1048576");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.disk_cache_gsfa_below_floor_ttl_secs, 0);
+        assert_eq!(cfg.disk_cache_gsfa_below_floor_max_bytes, 1_048_576);
+        assert!(
+            RpcConfig::try_parse_from([
+                "superbank-rpc",
+                "--disk-cache-gsfa-below-floor-ttl-secs",
+                "86401"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

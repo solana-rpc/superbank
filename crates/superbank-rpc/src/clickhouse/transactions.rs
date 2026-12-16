@@ -29,8 +29,9 @@ use super::read_query::admission;
 use super::rows::{TransactionRow, fetch_single_transaction_row, map_transaction_row};
 use super::sharding::ShardTopology;
 use super::types::{
-    PaginationToken, QueryTimings, SignatureSlot, SortOrder, StoredTransactionRecord,
-    TokenAccountsFilter, TransactionsForAddressQuery, TransactionsForAddressRecord,
+    PaginationToken, PrimaryTransactionRead, QueryTimings, SignatureLookupSource, SignatureSlot,
+    SortOrder, StoredTransactionRecord, TokenAccountsFilter, TransactionsForAddressQuery,
+    TransactionsForAddressRecord,
 };
 use super::util::{
     append_max_execution_time_setting, format_gsfa_memo, parse_err_json,
@@ -704,7 +705,7 @@ impl ClickHouseClient {
     pub async fn get_transaction_by_signature(
         &self,
         signature: &str,
-    ) -> ProcessingResult<(Option<StoredTransactionRecord>, QueryTimings)> {
+    ) -> ProcessingResult<PrimaryTransactionRead> {
         self.with_operation_timeout("get_transaction_by_signature", async {
             let (signature_bytes, signature_literal) = decode_transaction_signature(signature)?;
             if self.get_transaction_single_round_trip_enabled() {
@@ -712,19 +713,19 @@ impl ClickHouseClient {
                     .get_transaction_single_round_trip(signature_bytes, &signature_literal)
                     .await;
             }
-            let (slot_opt, mut timings) = self
+            let (slot_opt, mut timings, source) = self
                 .get_signature_slot_by_signature_bytes(signature_bytes)
                 .await?;
 
             let Some(position) = slot_opt else {
-                return Ok((None, timings));
+                return Ok((None, timings, source));
             };
             let _http_permit = self.acquire_http_query_permit().await?;
             let (record, payload_timings) = self
                 .fetch_transaction_at_position(&signature_literal, position)
                 .await?;
             timings.add(payload_timings);
-            Ok((record, timings))
+            Ok((record, timings, source))
         })
         .await
     }
@@ -742,7 +743,7 @@ impl ClickHouseClient {
         &self,
         signature_bytes: SignatureBytes,
         signature_literal: &str,
-    ) -> ProcessingResult<(Option<StoredTransactionRecord>, QueryTimings)> {
+    ) -> ProcessingResult<PrimaryTransactionRead> {
         let call_start = Instant::now();
         let mut waited = false;
 
@@ -766,14 +767,14 @@ impl ClickHouseClient {
                         QueryTimings::zero()
                     };
                     let Some(position) = value else {
-                        return Ok((None, timings));
+                        return Ok((None, timings, SignatureLookupSource::SlotCache));
                     };
                     let _http_permit = self.acquire_http_query_permit().await?;
                     let (record, payload_timings) = self
                         .fetch_transaction_at_position(signature_literal, position)
                         .await?;
                     timings.add(payload_timings);
-                    return Ok((record, timings));
+                    return Ok((record, timings, SignatureLookupSource::SlotCache));
                 }
                 CacheStart::Wait(wait) => {
                     waited = true;
@@ -794,7 +795,11 @@ impl ClickHouseClient {
                                 slot_idx: row.slot_idx,
                             });
                             leader.finish(position).await;
-                            return Ok((row_opt.map(map_transaction_row), timings));
+                            return Ok((
+                                row_opt.map(map_transaction_row),
+                                timings,
+                                SignatureLookupSource::Primary,
+                            ));
                         }
                         Err(err) => {
                             leader.fail().await;
@@ -1968,11 +1973,12 @@ mod tests {
             .signature_slot_cache
             .prime_for_tests(signature_bytes, None)
             .await;
-        let (record, timings) = client
+        let (record, timings, source) = client
             .get_transaction_by_signature(&bs58::encode(signature_bytes).into_string())
             .await
             .expect("cached miss");
         assert!(record.is_none());
+        assert_eq!(source, SignatureLookupSource::SlotCache);
         assert_eq!(timings.rows_returned, 0);
     }
 
@@ -2002,8 +2008,7 @@ mod tests {
     async fn spawn_single_round_trip_waiter(
         client: &Arc<ClickHouseClient>,
         signature_bytes: SignatureBytes,
-    ) -> tokio::task::JoinHandle<ProcessingResult<(Option<StoredTransactionRecord>, QueryTimings)>>
-    {
+    ) -> tokio::task::JoinHandle<ProcessingResult<PrimaryTransactionRead>> {
         let spawned = client.clone();
         let signature = bs58::encode(signature_bytes).into_string();
         let handle =
@@ -2047,8 +2052,9 @@ mod tests {
         let waiter = spawn_single_round_trip_waiter(&client, signature_bytes).await;
 
         leader.finish(None).await;
-        let (record, timings) = waiter.await.expect("join").expect("leader miss");
+        let (record, timings, source) = waiter.await.expect("join").expect("leader miss");
         assert!(record.is_none());
+        assert_eq!(source, SignatureLookupSource::SlotCache);
         // Waited timings, not the zero timings of an immediate cache hit.
         assert!(timings.rows_read_unknown);
         assert_eq!(timings.rows_returned, 0);
@@ -2187,14 +2193,16 @@ mod tests {
         ] {
             let signature_bytes = [fill; 64];
             let signature = bs58::encode(signature_bytes).into_string();
-            let (before, _) = two_query
+            let (before, _, source_before) = two_query
                 .get_transaction_by_signature(&signature)
                 .await
                 .expect("two-query read");
-            let (after, timings) = one_query
+            let (after, timings, source_after) = one_query
                 .get_transaction_by_signature(&signature)
                 .await
                 .expect("one-query read");
+            assert_eq!(source_before, SignatureLookupSource::Primary);
+            assert_eq!(source_after, SignatureLookupSource::Primary);
             let position = |record: &Option<StoredTransactionRecord>| {
                 key(record).map(|(_, slot, slot_idx)| (slot, slot_idx))
             };
@@ -2219,10 +2227,11 @@ mod tests {
             assert_eq!(cached, expected, "signature {}", fill as char);
 
             // A second read takes the cached path and returns the same result.
-            let (again, _) = one_query
+            let (again, _, source_again) = one_query
                 .get_transaction_by_signature(&signature)
                 .await
                 .expect("cached read");
+            assert_eq!(source_again, SignatureLookupSource::SlotCache);
             assert_eq!(key(&again), key(&after), "signature {}", fill as char);
         }
         execute(&http, &url, format!("DROP DATABASE {database}")).await;

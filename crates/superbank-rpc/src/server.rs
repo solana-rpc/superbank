@@ -565,6 +565,12 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
     ) {
         warn!("SIGNATURE_STATUS_HISTORY_CACHE_ENTRIES > 0 but {reason}");
     }
+    if let Some(reason) = inert_status_history_cache(
+        args.get_transaction_history_cache_entries,
+        status_history_tiers,
+    ) {
+        warn!("GET_TRANSACTION_HISTORY_CACHE_ENTRIES > 0 but {reason}");
+    }
 
     metrics::watch_hydration_permits(hydration.clone());
     let state = Arc::new(AppState {
@@ -608,6 +614,11 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
             args.signature_status_history_cache_entries,
             args.signature_status_history_cache_max_bytes,
             Duration::from_secs(args.signature_status_history_cache_ttl_secs),
+        ),
+        transaction_history_cache: StatusHistoryCache::for_transactions(
+            args.get_transaction_history_cache_entries,
+            args.get_transaction_history_cache_max_bytes,
+            Duration::from_secs(args.get_transaction_history_cache_ttl_secs),
         ),
         #[cfg(feature = "grpc-head-cache")]
         head_cache,
@@ -1023,6 +1034,8 @@ async fn start_disk_cache(
             args.disk_cache_gsfa_empty_watermark_ttl_secs,
         ),
         gsfa_empty_watermark_max_entries: args.disk_cache_gsfa_empty_watermark_max_entries as usize,
+        gsfa_below_floor_ttl: Duration::from_secs(args.disk_cache_gsfa_below_floor_ttl_secs),
+        gsfa_below_floor_max_bytes: args.disk_cache_gsfa_below_floor_max_bytes,
         schema_check_interval: Duration::from_secs(args.disk_cache_schema_check_interval_secs),
         memory_blocks_metadata,
         memory_retain_slots: args.disk_cache_memory_retain_slots,

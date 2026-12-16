@@ -196,6 +196,8 @@ Address history requests share a separate `DISK_CACHE_ADDRESS_QUERY_TIMEOUT_MS` 
 (default `100` ms) across signature bounds, address scans, and transaction hydration. Expiry
 falls back to primary ClickHouse; the general cache and maintenance deadlines remain independent.
 
+With `GSFA_RACE_PRIMARY=false`, `getSignaturesForAddress` keeps the primary page below the local coverage floor in memory. `DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS` (default `600`) bounds how long a primary backfill below the floor stays unseen, and `DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES` (default 64 MiB) bounds memory; `0` for either disables the cache. See the [disk cache section](crates/superbank-rpc/README.md#optional-local-clickhouse-forward-cache-disk-cache).
+
 The RPC server bounds primary signature-status history work with
 `GET_SIGNATURE_STATUSES_MAX_CONCURRENCY` (default `4`) and
 `GET_SIGNATURE_STATUSES_MAX_THREADS` (default `2`). `CLICKHOUSE_CLUSTER` identifies the primary
@@ -213,6 +215,8 @@ retain admission longer; the five-second unconfirmed threshold is evaluated afte
 Writes and native TCP reads retain
 their existing behavior. Use `rbx2` for RBX2 or an empty value for standalone ClickHouse. See the
 [RPC configuration and cancellation requirements](crates/superbank-rpc/README.md#http-select-lifetime-and-cancellation).
+
+`GET_TRANSACTION_HISTORY_CACHE_ENTRIES` (default `0`, off) remembers a `null` primary answer to an unpinned `getTransaction`. A repeat request then skips the primary while the head cache and the disk cache prove that the transaction has not landed. `GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES` (default 64 MiB) and `GET_TRANSACTION_HISTORY_CACHE_TTL_SECS` (default `300`) bound it. It needs both the `grpc-head-cache` and `disk-cache` features. See the [getTransaction absence cache](crates/superbank-rpc/README.md#primary-gettransaction-absence-cache).
 
 - `superbank` supports YAML config, CLI flags, and environment variables.
   Precedence is: flags > env > config file > defaults.
