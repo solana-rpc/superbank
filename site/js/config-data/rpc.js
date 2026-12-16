@@ -879,7 +879,7 @@ export default {
         opt('DISK_CACHE_MEMORY_RETAIN_SLOTS', {
           type: 'u64',
           required: 'when `DISK_CACHE_MEMORY_TABLES` is set',
-          text: 'Row cap of the Memory table, in slots.',
+          text: 'Row cap of the Memory table, in slots. Eviction and the backfill then keep this many slots in every cache table.',
           relations: [{ type: 'capped-by', to: 'DISK_CACHE_RETAIN_SLOTS' }],
         }),
         opt('DISK_CACHE_MEMORY_MAX_BYTES', {

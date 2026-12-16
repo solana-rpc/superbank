@@ -5,11 +5,16 @@ use super::*;
 
 const MAX_ROUNDS: usize = 20;
 
-async fn insert_blocks(client: &clickhouse::Client, database: &str, first: u64, count: u64) {
+pub(super) async fn insert_blocks(
+    client: &clickhouse::Client,
+    database: &str,
+    first: u64,
+    count: u64,
+) {
     execute(client, &format!("INSERT INTO {database}.blocks_metadata (slot,parent_slot,blockhash,parent_blockhash,block_time,block_height,executed_transaction_count) SELECT number,number-1,toFixedString('hash',32),toFixedString('hash',32),1700000000+number,number,1 FROM numbers({first},{count})")).await;
 }
 
-async fn insert_slot_transactions(
+pub(super) async fn insert_slot_transactions(
     client: &clickhouse::Client,
     database: &str,
     first: u64,
@@ -18,8 +23,30 @@ async fn insert_slot_transactions(
     execute(client, &format!("INSERT INTO {database}.transactions (signature,slot,slot_idx,tx_signatures,tx_account_keys,tx_num_required_signatures,meta_status_ok) SELECT toFixedString(concat('sig-',toString(number)),64),number,0,[toFixedString(concat('sig-',toString(number)),64)],[toFixedString('address',32),toFixedString(concat('key-',toString(number)),32)],1,1 FROM numbers({first},{count})")).await;
 }
 
+/// A primary client that reads the test's source database.
+pub(super) fn source_client(url: &str, database: &str) -> ClickHouseClient {
+    let mut source = ClickHouseClient::new(
+        url,
+        database,
+        "default",
+        "",
+        ClickHouseClientOptions::new(
+            RoutingPolicy {
+                transport: RoutingTransport::Http,
+                scope: RoutingScope::Distributed,
+            },
+            None,
+            vec![],
+            format!("{database}.gsfa_hot"),
+            format!("{database}.gsfa_hot"),
+        ),
+    );
+    source.use_table_names(ClickHouseTableNames::in_database(database));
+    source
+}
+
 /// Runs filler rounds as `filler::run` does, and returns the ranges that each round read.
-async fn drive(
+pub(super) async fn drive(
     cache: &DiskCache,
     source: &ClickHouseClient,
     cfg: &filler::FillerConfig,
@@ -44,7 +71,7 @@ async fn drive(
     panic!("the backfill did not settle in {MAX_ROUNDS} rounds: {rounds:?}");
 }
 
-fn slots_read(rounds: &[Vec<filler::SlotRange>]) -> u64 {
+pub(super) fn slots_read(rounds: &[Vec<filler::SlotRange>]) -> u64 {
     rounds
         .iter()
         .flatten()
@@ -65,23 +92,7 @@ async fn byte_budget_below_the_window_stops_the_backfill() {
     fixture(&client, &database).await;
     insert_blocks(&client, &database, 50, 360).await;
     insert_slot_transactions(&client, &database, 10, 400).await;
-    let mut source = ClickHouseClient::new(
-        &url,
-        &database,
-        "default",
-        "",
-        ClickHouseClientOptions::new(
-            RoutingPolicy {
-                transport: RoutingTransport::Http,
-                scope: RoutingScope::Distributed,
-            },
-            None,
-            vec![],
-            format!("{database}.gsfa_hot"),
-            format!("{database}.gsfa_hot"),
-        ),
-    );
-    source.use_table_names(ClickHouseTableNames::in_database(&database));
+    let source = source_client(&url, &database);
     // One worker plans 64 slots a round.
     let filler_cfg = filler::FillerConfig {
         retain_slots: 400,

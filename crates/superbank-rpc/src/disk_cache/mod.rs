@@ -539,6 +539,17 @@ impl DiskCache {
         self.inner.min_retained.load(Ordering::Relaxed)
     }
 
+    /// The lowest slot that eviction keeps below `head`: the Memory `blocks_metadata`
+    /// window when it is set, else the retention window.
+    pub(crate) fn window_floor(&self, head: u64) -> u64 {
+        let cfg = &self.inner.cfg;
+        let slots = cfg
+            .memory_retain_slots
+            .filter(|_| cfg.memory_blocks_metadata)
+            .map_or(cfg.retain_slots, |memory| memory.min(cfg.retain_slots));
+        head.saturating_sub(slots.saturating_sub(1))
+    }
+
     /// The lowest slot to backfill: the window floor, raised to the byte floor.
     pub(crate) fn backfill_floor(&self, window_floor: u64) -> u64 {
         window_floor.max(self.inner.byte_floor.load(Ordering::Relaxed))
@@ -1128,15 +1139,7 @@ impl DiskCache {
             return Ok(false);
         };
         let old_floor = self.min_retained_slot();
-        let effective_retain_slots = self
-            .inner
-            .cfg
-            .memory_retain_slots
-            .filter(|_| self.inner.cfg.memory_blocks_metadata)
-            .map_or(self.inner.cfg.retain_slots, |memory| {
-                memory.min(self.inner.cfg.retain_slots)
-            });
-        let window_floor = head.saturating_sub(effective_retain_slots.saturating_sub(1));
+        let window_floor = self.window_floor(head);
         let mut new_floor = window_floor;
         let mut byte_budget_bound = false;
         let mut bytes = 0;

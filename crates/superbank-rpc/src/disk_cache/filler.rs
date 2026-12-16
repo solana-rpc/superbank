@@ -387,8 +387,8 @@ pub(super) fn plan_round(
     attempts: &mut FillAttempts,
     cfg: &FillerConfig,
 ) -> Vec<SlotRange> {
-    // Slots below the byte floor would only be evicted again.
-    let floor = cache.backfill_floor(window_floor);
+    // Slots below the cache window or the byte floor would only be evicted again.
+    let floor = cache.backfill_floor(window_floor.max(cache.window_floor(tip)));
     attempts.retain_from(floor);
     attempts.release_due(Instant::now());
     crate::metrics::disk_cache_given_up_slots(attempts.given_up_count());
@@ -976,10 +976,43 @@ mod tests {
         );
     }
 
+    /// A cache that holds slots 150..=200, with a 1,000-slot window and an optional Memory window.
+    fn windowed_cache(memory_retain_slots: Option<u64>) -> DiskCache {
+        let local = crate::tests::test_state().clickhouse.clone();
+        let mut cache = DiskCache::for_range_tests(local, None, &[(150, 200)]);
+        let cfg = &mut Arc::get_mut(&mut cache.inner).expect("unshared cache").cfg;
+        cfg.retain_slots = 1_000;
+        cfg.memory_blocks_metadata = memory_retain_slots.is_some();
+        cfg.memory_retain_slots = memory_retain_slots;
+        cache
+    }
+
+    #[tokio::test]
+    async fn round_plans_no_slot_below_the_memory_window() {
+        let cache = windowed_cache(Some(60));
+        let cfg = FillerConfig::default();
+        let mut attempts = no_attempts();
+        // The Memory window keeps 141..=200, so eviction would drop any slot below 141.
+        assert_eq!(cache.window_floor(200), 141);
+        assert_eq!(
+            plan_round(&cache, 100, 200, &mut attempts, &cfg),
+            vec![
+                SlotRange {
+                    start: 142,
+                    end: 149
+                },
+                SlotRange {
+                    start: 141,
+                    end: 141
+                }
+            ]
+        );
+        assert_eq!(windowed_cache(None).window_floor(200), 0);
+    }
+
     #[tokio::test]
     async fn round_plans_no_slot_below_the_byte_floor() {
-        let local = crate::tests::test_state().clickhouse.clone();
-        let cache = DiskCache::for_range_tests(local, None, &[(150, 200)]);
+        let cache = windowed_cache(None);
         let cfg = FillerConfig::default();
         let mut attempts = no_attempts();
         assert_eq!(
