@@ -283,6 +283,7 @@ pub(crate) async fn run(
         last_source_tip = Some(window.source_tip);
         let ranges = plan_round(&cache, window.floor, window.tip, &mut attempts, &cfg);
         if ranges.is_empty() {
+            check_warmup(&cache, window.tip, &attempts);
             if let Err(err) = cache.maybe_evict().await {
                 warn!("disk cache: retention check failed: {err}");
             }
@@ -353,6 +354,7 @@ pub(crate) async fn run(
             }
         }
 
+        check_warmup(&cache, window.tip, &attempts);
         if succeeded {
             if let Err(err) = cache.maybe_evict().await {
                 cache.set_ready(false);
@@ -402,6 +404,25 @@ pub(super) fn plan_round(
         cfg.slots_per_query,
         round_slot_limit(cfg.slots_per_query, cfg.max_concurrency),
     )
+}
+
+/// Sets the warm-up latch once every slot of the window that ends at `tip` is covered or given up.
+fn check_warmup(cache: &DiskCache, tip: u64, attempts: &FillAttempts) {
+    let Some(start) = cache.warmup_start(tip) else {
+        return;
+    };
+    // The backfill never fills below its floor, so the window cannot wait for those slots.
+    let start = cache.backfill_floor(start.max(cache.window_floor(tip)));
+    if only_given_up(&cache.holes_in(start, tip), attempts) {
+        cache.set_warm(start, tip);
+    }
+}
+
+/// Whether every hole is a given-up slot; a source gap must not hold the node cold.
+fn only_given_up(holes: &[(u64, u64)], attempts: &FillAttempts) -> bool {
+    holes
+        .iter()
+        .all(|&(start, end)| (start..=end).all(|slot| attempts.is_given_up(slot)))
 }
 
 fn round_slot_limit(slots_per_query: u64, max_concurrency: usize) -> u64 {
@@ -866,6 +887,46 @@ mod tests {
         assert_eq!(attempts.given_up_count(), 0);
     }
 
+    fn warmup_cache(coverage: &[(u64, u64)]) -> DiskCache {
+        // Startup rejects a warm-up window wider than retention, so keep 1,000 slots.
+        warmup_cache_with_window(coverage, None, 50)
+    }
+
+    #[test]
+    fn warmup_latches_once_the_newest_window_is_covered() {
+        let attempts = no_attempts();
+        let cache = warmup_cache(&[(60, 100)]);
+        assert!(!cache.warm());
+        check_warmup(&cache, 100, &attempts);
+        assert!(!cache.warm(), "slots 51..=59 are missing");
+
+        let cache = warmup_cache(&[(51, 100)]);
+        check_warmup(&cache, 110, &attempts);
+        assert!(!cache.warm(), "the tip moved past the covered span");
+        check_warmup(&cache, 100, &attempts);
+        assert!(cache.warm());
+
+        check_warmup(&cache, 1_000, &attempts);
+        assert!(
+            cache.warm(),
+            "a later gap at the tip does not clear the latch"
+        );
+        assert_eq!(cache.warmup_start(1_000), None);
+    }
+
+    #[test]
+    fn warmup_counts_given_up_slots_as_covered() {
+        let t0 = Instant::now();
+        let mut attempts = FillAttempts::new(1, RETRY);
+        let cache = warmup_cache(&[(51, 70), (72, 100)]);
+        check_warmup(&cache, 100, &attempts);
+        assert!(!cache.warm());
+
+        assert_eq!(attempts.incomplete(71, t0), Some(GiveUp::First));
+        check_warmup(&cache, 100, &attempts);
+        assert!(cache.warm());
+    }
+
     #[test]
     fn zero_retry_interval_never_releases() {
         let t0 = Instant::now();
@@ -1008,6 +1069,54 @@ mod tests {
             ]
         );
         assert_eq!(windowed_cache(None).window_floor(200), 0);
+    }
+
+    /// A warm-up cache with 1,000 slots of retention and an optional Memory window.
+    fn warmup_cache_with_window(
+        coverage: &[(u64, u64)],
+        memory_retain_slots: Option<u64>,
+        warmup_slots: u64,
+    ) -> DiskCache {
+        let local = crate::tests::test_state().clickhouse.clone();
+        let mut cache = DiskCache::for_warmup_tests(local, None, coverage, warmup_slots);
+        let cfg = &mut Arc::get_mut(&mut cache.inner).expect("unshared cache").cfg;
+        cfg.retain_slots = 1_000;
+        cfg.memory_blocks_metadata = memory_retain_slots.is_some();
+        cfg.memory_retain_slots = memory_retain_slots;
+        cache
+    }
+
+    #[tokio::test]
+    async fn warmup_latches_when_the_byte_floor_cuts_into_the_window() {
+        let cfg = FillerConfig::default();
+        let mut attempts = no_attempts();
+        // The warm-up window is 101..=200. The byte budget binds at slot 150.
+        let cache = warmup_cache_with_window(&[(150, 200)], None, 100);
+        cache.inner.byte_floor.store(150, Ordering::Relaxed);
+        for _ in 0..3 {
+            assert!(plan_round(&cache, 101, 200, &mut attempts, &cfg).is_empty());
+            check_warmup(&cache, 200, &attempts);
+        }
+        assert!(
+            cache.warm(),
+            "101..=149 are below the byte floor and are never filled"
+        );
+    }
+
+    #[tokio::test]
+    async fn warmup_latches_when_the_memory_window_cuts_into_the_window() {
+        let cfg = FillerConfig::default();
+        let mut attempts = no_attempts();
+        // The warm-up window is 101..=200. The Memory window keeps 141..=200.
+        let cache = warmup_cache_with_window(&[(141, 200)], Some(60), 100);
+        for _ in 0..3 {
+            assert!(plan_round(&cache, 101, 200, &mut attempts, &cfg).is_empty());
+            check_warmup(&cache, 200, &attempts);
+        }
+        assert!(
+            cache.warm(),
+            "101..=140 are below the Memory window and are never filled"
+        );
     }
 
     #[tokio::test]

@@ -78,6 +78,8 @@ pub(crate) struct DiskCacheConfig {
     pub(crate) password: String,
     pub(crate) required: bool,
     pub(crate) retain_slots: u64,
+    /// Newest claimable slots to cover once before `/ready` passes; 0 starts warm.
+    pub(crate) warmup_slots: u64,
     pub(crate) max_bytes: u64,
     pub(crate) key_index_max_memory_bytes: u64,
     pub(crate) query_concurrency: usize,
@@ -316,6 +318,8 @@ pub(crate) struct DiskCacheInner {
     /// Backfill stops here while the byte budget binds; 0 when it does not.
     byte_floor: AtomicU64,
     ready: AtomicBool,
+    /// Set once the warm-up window is covered; never cleared.
+    warm: AtomicBool,
     #[cfg_attr(not(feature = "grpc-head-cache"), allow(dead_code))]
     gsfa_watermarks: gsfa_watermark::GsfaWatermarks,
     gsfa_below_floor: gsfa_below_floor::GsfaBelowFloorCache,
@@ -328,7 +332,18 @@ impl DiskCache {
         index: Option<block_index::BlockIndex>,
         coverage: &[(u64, u64)],
     ) -> Self {
-        let cfg = key_tests::config(String::new(), "test".into());
+        Self::for_warmup_tests(local, index, coverage, 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_warmup_tests(
+        local: ClickHouseClient,
+        index: Option<block_index::BlockIndex>,
+        coverage: &[(u64, u64)],
+        warmup_slots: u64,
+    ) -> Self {
+        let mut cfg = key_tests::config(String::new(), "test".into());
+        cfg.warmup_slots = warmup_slots;
         let key_index = Arc::new(key_index::KeyIndex::new(&cfg));
         let mut map = CoverageMap::new();
         for &(a, b) in coverage {
@@ -354,6 +369,7 @@ impl DiskCache {
                 min_retained: AtomicU64::new(0),
                 byte_floor: AtomicU64::new(0),
                 ready: AtomicBool::new(true),
+                warm: AtomicBool::new(warmup_slots == 0),
                 gsfa_watermarks: gsfa_watermark::GsfaWatermarks::new(Duration::ZERO, 1),
                 gsfa_below_floor: gsfa_below_floor::GsfaBelowFloorCache::new(Duration::ZERO, 0),
             }),
@@ -455,6 +471,7 @@ impl DiskCache {
             cfg.gsfa_below_floor_ttl,
             cfg.gsfa_below_floor_max_bytes,
         );
+        let warm = cfg.warmup_slots == 0;
         let inner = Arc::new(DiskCacheInner {
             gsfa_watermarks,
             gsfa_below_floor,
@@ -473,7 +490,9 @@ impl DiskCache {
             min_retained: AtomicU64::new(0),
             byte_floor: AtomicU64::new(0),
             ready: AtomicBool::new(false),
+            warm: AtomicBool::new(warm),
         });
+        crate::metrics::disk_cache_set_warm(warm);
         let cache = Self { inner };
         cache.reload_coverage().await?;
         cache.maybe_evict().await?;
@@ -534,6 +553,26 @@ impl DiskCache {
     pub(crate) fn set_ready(&self, ready: bool) {
         self.inner.ready.store(ready, Ordering::Release);
         crate::metrics::disk_cache_set_active(ready);
+    }
+
+    /// Whether the cache has covered its warm-up window once (`DISK_CACHE_WARMUP_SLOTS`).
+    pub(crate) fn warm(&self) -> bool {
+        self.inner.warm.load(Ordering::Acquire)
+    }
+
+    /// The first slot of the warm-up window that ends at `tip`; `None` once warm.
+    pub(crate) fn warmup_start(&self, tip: u64) -> Option<u64> {
+        (!self.warm()).then(|| tip.saturating_sub(self.inner.cfg.warmup_slots.saturating_sub(1)))
+    }
+
+    pub(crate) fn set_warm(&self, start: u64, tip: u64) {
+        if !self.inner.warm.swap(true, Ordering::AcqRel) {
+            crate::metrics::disk_cache_set_warm(true);
+            info!(
+                start,
+                tip, "disk cache: warm-up window covered; /ready now passes"
+            );
+        }
     }
 
     /// getSignaturesForAddress empty-address watermarks (see [`gsfa_watermark`]).

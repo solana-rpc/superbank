@@ -662,9 +662,17 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
         .layer(GlobalAdmissionLayer::new(args.rpc_concurrency_limit))
         .layer(CorsLayer::permissive());
 
+    #[cfg(feature = "disk-cache")]
+    let disk_cache_warmup = args.disk_cache_enabled && args.disk_cache_warmup_slots > 0;
+    #[cfg(not(feature = "disk-cache"))]
+    let disk_cache_warmup = false;
     let app = Router::new()
         .route("/", post(handle_json_rpc_with_headers))
         .route("/health", get(health))
+        .route(
+            "/ready",
+            get(move |State(state): State<Arc<AppState>>| ready(state, disk_cache_warmup)),
+        )
         .layer(rpc_layers)
         .with_state(state.clone());
     let app = if args.rpc_response_gzip_enabled {
@@ -965,6 +973,21 @@ fn validate_disk_cache_args(args: &RpcConfig) -> Result<(), RpcError> {
             "DISK_CACHE_MEMORY_RETAIN_SLOTS cannot exceed DISK_CACHE_RETAIN_SLOTS".to_string(),
         ));
     }
+    if args.disk_cache_warmup_slots > 0 {
+        if !args.disk_cache_backfill_enabled {
+            return Err(RpcError::Config(
+                "DISK_CACHE_WARMUP_SLOTS requires DISK_CACHE_BACKFILL_ENABLED=true".to_string(),
+            ));
+        }
+        if args
+            .disk_cache_retain_slots
+            .is_some_and(|retain| args.disk_cache_warmup_slots > retain)
+        {
+            return Err(RpcError::Config(
+                "DISK_CACHE_WARMUP_SLOTS cannot exceed DISK_CACHE_RETAIN_SLOTS".to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1010,6 +1033,7 @@ async fn start_disk_cache(
         password: args.disk_cache_clickhouse_password.clone(),
         required: args.disk_cache_required,
         retain_slots,
+        warmup_slots: args.disk_cache_warmup_slots,
         max_bytes: args.disk_cache_max_bytes,
         key_index_max_memory_bytes: args.disk_cache_key_index_max_memory_bytes,
         query_concurrency: args.disk_cache_query_concurrency as usize,
@@ -1067,6 +1091,7 @@ async fn start_disk_cache(
         compact_transactions_parts = disk_cfg.compact_transactions_parts,
         key_tables = disk_cfg.key_tables,
         gsfa_race_primary = disk_cfg.gsfa_race_primary,
+        warmup_slots = disk_cfg.warmup_slots,
         "disk cache: starting"
     );
 
@@ -1179,6 +1204,17 @@ async fn health(State(state): State<Arc<AppState>>) -> StatusCode {
     {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
+    StatusCode::OK
+}
+
+/// 503 until the disk cache first covers `DISK_CACHE_WARMUP_SLOTS`, then 200 until exit.
+async fn ready(state: Arc<AppState>, disk_cache_warmup: bool) -> StatusCode {
+    #[cfg(feature = "disk-cache")]
+    if disk_cache_warmup && !state.disk_cache().is_some_and(|cache| cache.warm()) {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    #[cfg(not(feature = "disk-cache"))]
+    let _ = (state, disk_cache_warmup);
     StatusCode::OK
 }
 
@@ -1719,5 +1755,64 @@ mod tests {
 
         cfg.disk_cache_block_index_max_memory_bytes = Some(64 * 1024 * 1024);
         validate_disk_cache_args(&cfg).expect("bounded block index config");
+    }
+
+    #[cfg(feature = "disk-cache")]
+    #[tokio::test]
+    async fn ready_waits_for_the_disk_cache_warmup_only_when_set() {
+        use super::ready;
+        use crate::disk_cache::DiskCache;
+        use axum::http::StatusCode;
+        use std::sync::Arc;
+
+        let mut state = crate::tests::test_state();
+        assert_eq!(ready(state.clone(), false).await, StatusCode::OK);
+        assert_eq!(
+            ready(state.clone(), true).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the cache is not open yet"
+        );
+
+        let cache = DiskCache::for_warmup_tests(state.clickhouse.clone(), None, &[], 50);
+        Arc::get_mut(&mut state).unwrap().disk_cache = Some(Arc::new(
+            tokio::sync::OnceCell::new_with(Some(Arc::new(cache.clone()))),
+        ));
+        assert_eq!(
+            ready(state.clone(), true).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(ready(state.clone(), false).await, StatusCode::OK);
+
+        cache.set_warm(51, 100);
+        assert_eq!(ready(state.clone(), true).await, StatusCode::OK);
+    }
+
+    #[cfg(feature = "disk-cache")]
+    #[test]
+    fn warmup_needs_the_filler_and_fits_the_retention_window() {
+        use clap::Parser;
+
+        let _env_lock = crate::config::ENV_TEST_LOCK.lock().expect("env lock");
+        let mut cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        cfg.disk_cache_enabled = true;
+        cfg.disk_cache_retain_slots = Some(1_000);
+        cfg.disk_cache_warmup_slots = 1_001;
+        assert!(
+            validate_disk_cache_args(&cfg)
+                .expect_err("a window wider than retention never fills")
+                .to_string()
+                .contains("cannot exceed DISK_CACHE_RETAIN_SLOTS")
+        );
+
+        cfg.disk_cache_warmup_slots = 1_000;
+        validate_disk_cache_args(&cfg).expect("a window equal to retention");
+
+        cfg.disk_cache_backfill_enabled = false;
+        assert!(
+            validate_disk_cache_args(&cfg)
+                .expect_err("without the filler nothing warms the cache")
+                .to_string()
+                .contains("DISK_CACHE_BACKFILL_ENABLED")
+        );
     }
 }

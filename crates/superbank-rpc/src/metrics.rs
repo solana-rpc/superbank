@@ -950,6 +950,8 @@ pub struct Metrics {
     #[cfg(feature = "disk-cache")]
     disk_cache_active: Gauge,
     #[cfg(feature = "disk-cache")]
+    disk_cache_warm: Gauge,
+    #[cfg(feature = "disk-cache")]
     disk_cache_reads_total: Family<DiskCacheReadLabels, Counter>,
     #[cfg(feature = "disk-cache")]
     disk_cache_tip_gap_total: Family<DiskCacheReadLabels, Counter>,
@@ -1196,6 +1198,8 @@ impl Metrics {
         let disk_cache_key_index_unknown_partitions = Gauge::default();
         #[cfg(feature = "disk-cache")]
         let disk_cache_active = Gauge::default();
+        #[cfg(feature = "disk-cache")]
+        let disk_cache_warm = Gauge::default();
         #[cfg(feature = "disk-cache")]
         let disk_cache_reads_total = Family::default();
         #[cfg(feature = "disk-cache")]
@@ -1820,6 +1824,11 @@ impl Metrics {
                 disk_cache_active.clone(),
             );
             registry.register(
+                "disk_cache_warm",
+                "Whether the disk cache has covered its warm-up window since start (1); DISK_CACHE_WARMUP_SLOTS=0 sets 1 at open",
+                disk_cache_warm.clone(),
+            );
+            registry.register(
                 "disk_cache_reads",
                 "Disk-cache read outcomes per operation",
                 disk_cache_reads_total.clone(),
@@ -2168,6 +2177,8 @@ impl Metrics {
             disk_cache_key_index_unknown_partitions,
             #[cfg(feature = "disk-cache")]
             disk_cache_active,
+            #[cfg(feature = "disk-cache")]
+            disk_cache_warm,
             #[cfg(feature = "disk-cache")]
             disk_cache_reads_total,
             #[cfg(feature = "disk-cache")]
@@ -3491,6 +3502,12 @@ pub(crate) fn superbank_grpc_stream_error(method: &'static str, stage: &'static 
 pub(crate) fn disk_cache_set_active(active: bool) {
     let metrics = metrics();
     metrics.disk_cache_active.set(i64::from(active));
+}
+
+#[cfg(feature = "disk-cache")]
+pub(crate) fn disk_cache_set_warm(warm: bool) {
+    let metrics = metrics();
+    metrics.disk_cache_warm.set(i64::from(warm));
 }
 
 #[cfg(feature = "disk-cache")]

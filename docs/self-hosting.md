@@ -663,10 +663,13 @@ Key configuration options:
 | `--disk-cache-backfill-slots-per-query` | `DISK_CACHE_BACKFILL_SLOTS_PER_QUERY` | `8` | Slots streamed and validated in one range |
 | `--disk-cache-backfill-concurrency` | `DISK_CACHE_BACKFILL_CONCURRENCY` | `4` | Concurrent independent ranges; accepted range is 1–64 |
 | `--disk-cache-backfill-max-slots-per-sec` | `DISK_CACHE_BACKFILL_MAX_SLOTS_PER_SEC` | `50` | Global admission rate across all ranges |
+| `--disk-cache-warmup-slots` | `DISK_CACHE_WARMUP_SLOTS` | `0` | Newest slots to cover once before `/ready` returns `200`; `0` makes `/ready` always return `200` |
 
 If `DISK_CACHE_MEMORY_TABLES=blocks_metadata`, also set `DISK_CACHE_MEMORY_RETAIN_SLOTS` and `DISK_CACHE_MEMORY_MAX_BYTES`. Memory coverage resets after a local ClickHouse restart before the forwarder republishes it. The primary cache budget does not include the separately owned block-index database. See the [RPC server reference](../crates/superbank-rpc/README.md#optional-local-clickhouse-forward-cache-disk-cache) for every forwarding, timeout, retention, and Memory-engine option.
 
 By default, local initialization is fail-open. The RPC server starts against the source cluster and retries the local cache in the background. Set `DISK_CACHE_REQUIRED=true` to make initialization and health strict.
+
+A new node with an empty cache sends every read to the source until the forwarder fills it. To keep it out of the load balancer meanwhile, set `DISK_CACHE_WARMUP_SLOTS` and point a readiness check at `GET /ready` on the RPC port. It returns `503` until the cache first covers that many of the newest slots, then `200` until the process exits.
 
 Observability: `superbank_disk_cache_*` metrics cover readiness, local ClickHouse bytes, coverage, read outcomes, forwarding, errors, rebuilds, and partition eviction. The `X-Superbank-Sources` response header reports `disk-cache` when the local tier contributes.
 
