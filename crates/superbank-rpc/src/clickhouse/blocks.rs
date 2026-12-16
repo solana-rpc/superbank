@@ -18,6 +18,7 @@ use super::QueryFreshnessClass;
 use super::client::ClickHouseClient;
 use super::constants::SLOT_SHARD_DIVISOR;
 use super::inflation_cache::{InflationBoundary, InflationEpochMetadata, complete_partition_slots};
+use super::metadata_decode::{DecodeError, MetadataRowStream};
 #[cfg(feature = "grpc-streaming")]
 use super::queries::build_transactions_by_slot_range_query;
 use super::queries::{
@@ -29,11 +30,12 @@ use super::read_query::ReadEndpoint;
 #[cfg(feature = "disk-cache")]
 use super::rows::BlockTimeRangeRow;
 use super::rows::{
-    BlockAccountsTransactionRow, BlockFullTransactionRow, BlockMetadataBaseRow, BlockMetadataRow,
-    BlockSignatureRow, fetch_blockhash_height_row, map_block_accounts_transaction_row,
-    map_block_full_transaction_row, map_block_metadata_base_row, map_block_metadata_row,
-    map_block_signature_row,
+    BlockAccountsTransactionRow, BlockFullTransactionRow, BlockMetadataBaseRow, BlockSignatureRow,
+    fetch_blockhash_height_row, map_block_accounts_transaction_row, map_block_full_transaction_row,
+    map_block_metadata_base_row, map_block_signature_row,
 };
+#[cfg(any(feature = "disk-cache", feature = "grpc-streaming"))]
+use super::rows::{BlockMetadataRow, map_block_metadata_row};
 #[cfg(feature = "grpc-streaming")]
 use super::rows::{TransactionRow, map_transaction_row};
 use super::types::{
@@ -1359,6 +1361,60 @@ fn build_transaction_count_query(
     )
 }
 
+/// The format `RowCursor` requests while row validation is on (the client default).
+/// Sending it from `fetch_bytes` keeps the request identical to `fetch::<BlockMetadataRow>()`.
+const ROW_BINARY_WITH_NAMES_AND_TYPES: &str = "RowBinaryWithNamesAndTypes";
+
+/// Reads block metadata rows with reward arrays and hands each to `on_row`, in response
+/// order. One pre-partitioned epoch's first block can be 75 MB in a single row; see
+/// [`super::metadata_decode`] for why this does not use `RowCursor`.
+async fn stream_block_metadata_rows(
+    client: &clickhouse::Client,
+    read_endpoint: &ReadEndpoint,
+    query: &str,
+    operation: &'static str,
+    mut on_row: impl FnMut(BlockMetadataRecord),
+) -> ProcessingResult<QueryTimings> {
+    let start = Instant::now();
+    let mut cursor = read_endpoint
+        .query(client, query, operation)
+        .await?
+        .fetch_bytes(ROW_BINARY_WITH_NAMES_AND_TYPES)
+        .map_err(|e| ProcessingError::database(e.to_string(), e))?;
+    let mut rows = MetadataRowStream::new();
+    let mut rows_returned = 0u64;
+    loop {
+        let chunk = cursor
+            .next()
+            .await
+            .map_err(|e| ProcessingError::database(e.to_string(), e))?;
+        let end_of_stream = chunk.is_none();
+        if let Some(chunk) = chunk {
+            rows.push(&chunk);
+        }
+        while let Some(record) = rows.next_row(end_of_stream).map_err(|err| match err {
+            DecodeError::Invalid(message) => ProcessingError::database_msg(message),
+            DecodeError::NotEnoughData => {
+                ProcessingError::database_msg("block metadata response ended early")
+            }
+        })? {
+            rows_returned += 1;
+            on_row(record);
+        }
+        if end_of_stream {
+            break;
+        }
+    }
+    Ok(QueryTimings {
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        received_bytes: cursor.received_bytes(),
+        decoded_bytes: cursor.decoded_bytes(),
+        rows_read: Some(0),
+        rows_read_unknown: true,
+        rows_returned,
+    })
+}
+
 async fn fetch_block_metadata_projection(
     client: &clickhouse::Client,
     read_endpoint: &ReadEndpoint,
@@ -1366,24 +1422,22 @@ async fn fetch_block_metadata_projection(
     include_rewards: bool,
 ) -> ProcessingResult<(Option<BlockMetadataRecord>, QueryTimings)> {
     if include_rewards {
-        let start = Instant::now();
-        let mut cursor = read_endpoint
-            .fetch::<BlockMetadataRow>(client, query, "fetch_block_metadata_projection")
-            .await
-            .map_err(|e| ProcessingError::database(e.to_string(), e))?;
-        let row_opt = cursor
-            .next_optional()
-            .await
-            .map_err(|e| ProcessingError::database(e.to_string(), e))?;
-        let timings = QueryTimings {
-            elapsed_ms: start.elapsed().as_millis() as u64,
-            received_bytes: cursor.received_bytes(),
-            decoded_bytes: cursor.decoded_bytes(),
-            rows_read: Some(0),
-            rows_read_unknown: true,
-            rows_returned: u64::from(row_opt.is_some()),
-        };
-        Ok((row_opt.map(map_block_metadata_row), timings))
+        let mut first = None;
+        let timings = stream_block_metadata_rows(
+            client,
+            read_endpoint,
+            query,
+            "fetch_block_metadata_projection",
+            |record| {
+                // `LIMIT 1` returns at most one row; like `next_optional`, keep the first
+                // and read the response to its end.
+                if first.is_none() {
+                    first = Some(record);
+                }
+            },
+        )
+        .await?;
+        Ok((first, timings))
     } else {
         let start = Instant::now();
         let mut cursor = read_endpoint

@@ -90,6 +90,7 @@ pub(crate) struct TransactionRow {
     pub(crate) meta_cost_units: Option<u64>,
 }
 
+#[cfg(any(feature = "disk-cache", feature = "grpc-streaming"))]
 #[derive(Deserialize, clickhouse::Row)]
 pub(crate) struct BlockMetadataRow {
     pub(crate) slot: u64,
@@ -398,7 +399,7 @@ pub(crate) fn map_block_metadata_base_row(row: BlockMetadataBaseRow) -> BlockMet
 }
 
 /// A footer needs both fields. A partial pair is treated as absent, never guessed.
-fn map_block_footer(
+pub(super) fn map_block_footer(
     block_producer_time_nanos: Option<u64>,
     block_user_agent: Option<ByteBuf>,
 ) -> Option<BlockFooterRecord> {
@@ -681,6 +682,7 @@ pub(crate) async fn fetch_blockhash_height_row(
     Ok((row_opt, timings))
 }
 
+#[cfg(any(feature = "disk-cache", feature = "grpc-streaming"))]
 pub(crate) fn map_block_metadata_row(row: BlockMetadataRow) -> BlockMetadataRecord {
     BlockMetadataRecord {
         slot: row.slot,
