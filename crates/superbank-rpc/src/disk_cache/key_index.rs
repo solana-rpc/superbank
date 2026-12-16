@@ -285,6 +285,9 @@ impl DiskCache {
         self: Arc<Self>,
         shutdown: tokio::sync::broadcast::Receiver<()>,
     ) {
+        if !self.serves_key_reads() {
+            return;
+        }
         run_workers(
             || self.build_signature_indexes(),
             || self.build_key_indexes(),

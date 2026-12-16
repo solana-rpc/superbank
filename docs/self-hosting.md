@@ -655,6 +655,7 @@ Key configuration options:
 | `--disk-cache-retain-slots` | `DISK_CACHE_RETAIN_SLOTS` | — | Finalized slots to retain; required when enabled |
 | `--disk-cache-max-bytes` | `DISK_CACHE_MAX_BYTES` | `0` | Enforced active-part budget for the primary cache database; `0` means unlimited. A too-small budget can purge the newest partition and leave the cache unready. |
 | `--disk-cache-partition-slots` | `DISK_CACHE_PARTITION_SLOTS` | automatic | Width of local slot partitions |
+| `--disk-cache-tables` | `DISK_CACHE_TABLES` | `all` | `blocks` caches only the block tables for a getBlock-only server; a change rebuilds the cache |
 | `--disk-cache-memory-tables` | `DISK_CACHE_MEMORY_TABLES` | empty | Memory-engine allowlist; only `blocks_metadata` is accepted |
 | `--disk-cache-block-index-enabled` | `DISK_CACHE_BLOCK_INDEX_ENABLED` | `false` | Durable block-time history plus a bounded in-process read tier; requires `DISK_CACHE_BLOCK_INDEX_MAX_MEMORY_BYTES` |
 | `--disk-cache-block-index-max-memory-bytes` | `DISK_CACHE_BLOCK_INDEX_MAX_MEMORY_BYTES` | — | Required memory budget; must fit one 8,125,000-byte segment |

@@ -466,6 +466,7 @@ pub(super) fn config(url: String, database: String) -> DiskCacheConfig {
         eviction_safe_hits: true,
         status_span_query: true,
         compact_transactions_parts: false,
+        key_tables: true,
         gsfa_race_primary: true,
         // Equal to get_tx_timeout: the unknown-membership gate is a no-op unless a test sets it.
         get_tx_unknown_timeout: Duration::from_secs(2),
@@ -1459,6 +1460,8 @@ mod agave43;
 mod gsfa_cursor_watermark;
 
 mod gsfa_below_floor;
+
+mod block_tables;
 
 mod part_layout;
 

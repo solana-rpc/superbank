@@ -424,6 +424,8 @@ pub struct ClickHouseClient {
     pub(crate) tcp_pool_max: usize,
     pub(crate) in_clause_chunk: usize,
     pub(crate) startup_table_check: ClickHouseStartupTableCheck,
+    /// Check the signature and address tables at startup; off for a block-only disk cache.
+    pub(crate) startup_key_tables: bool,
     #[cfg(test)]
     pub(crate) latest_finalized_slot_for_tests: Option<Option<u64>>,
 }
@@ -947,6 +949,7 @@ impl ClickHouseClient {
             tcp_pool_min: tcp_pool_min.min(tcp_pool_max.max(1)),
             in_clause_chunk: in_clause_chunk.max(1),
             startup_table_check,
+            startup_key_tables: true,
             #[cfg(test)]
             latest_finalized_slot_for_tests: None,
         }
@@ -1775,18 +1778,44 @@ impl ClickHouseClient {
             )
         };
 
-        self.check_gsfa_startup().await?;
+        if !self.startup_key_tables {
+            self.token_owner_activity_available = false;
+        } else {
+            self.check_gsfa_startup().await?;
 
-        let signature_statuses_table = &self.signature_statuses_table;
-        match self.startup_table_check {
-            ClickHouseStartupTableCheck::Count => {
-                let signature_row_count = self
-                    .with_http_query_timeout("startup_signatures_count", async {
+            let signature_statuses_table = &self.signature_statuses_table;
+            match self.startup_table_check {
+                ClickHouseStartupTableCheck::Count => {
+                    let signature_row_count = self
+                        .with_http_query_timeout("startup_signatures_count", async {
+                            self.read_one::<u64>(
+                                &format!("SELECT COUNT(*) FROM {}", signature_statuses_table),
+                                "create_tables",
+                            )
+                            .await
+                            .map_err(|e| {
+                                ProcessingError::database(
+                                    table_access_context(signature_statuses_table),
+                                    e,
+                                )
+                            })
+                        })
+                        .await?;
+
+                    tracing::info!(
+                        "📊 Database initialized - {} table: {} rows",
+                        signature_statuses_table,
+                        signature_row_count
+                    );
+                }
+                ClickHouseStartupTableCheck::Exists => {
+                    self.with_http_query_timeout("startup_signatures_exists", async {
                         self.read_one::<u64>(
-                            &format!("SELECT COUNT(*) FROM {}", signature_statuses_table),
+                            &format!("SELECT count() FROM {} WHERE 0", signature_statuses_table),
                             "create_tables",
                         )
                         .await
+                        .map(|_| ())
                         .map_err(|e| {
                             ProcessingError::database(
                                 table_access_context(signature_statuses_table),
@@ -1795,92 +1824,76 @@ impl ClickHouseClient {
                         })
                     })
                     .await?;
-
-                tracing::info!(
-                    "📊 Database initialized - {} table: {} rows",
-                    signature_statuses_table,
-                    signature_row_count
-                );
-            }
-            ClickHouseStartupTableCheck::Exists => {
-                self.with_http_query_timeout("startup_signatures_exists", async {
-                    self.read_one::<u64>(
-                        &format!("SELECT count() FROM {} WHERE 0", signature_statuses_table),
-                        "create_tables",
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| {
-                        ProcessingError::database(table_access_context(signature_statuses_table), e)
-                    })
-                })
-                .await?;
-                tracing::info!(
-                    "📊 Database initialized - {} table accessible",
-                    signature_statuses_table
-                );
-            }
-        }
-
-        let token_owner_activity_table = &self.token_owner_activity_table;
-        match self.startup_table_check {
-            ClickHouseStartupTableCheck::Count => {
-                match self
-                    .with_http_query_timeout("startup_token_owner_activity_count", async {
-                        self.read_one::<u64>(
-                            &format!("SELECT COUNT(*) FROM {}", token_owner_activity_table),
-                            "create_tables",
-                        )
-                        .await
-                        .map_err(|e| ProcessingError::database(e.to_string(), e))
-                    })
-                    .await
-                {
-                    Ok(count) => {
-                        self.token_owner_activity_available = true;
-                        tracing::info!(
-                            "📊 Database initialized - {} table: {} rows",
-                            token_owner_activity_table,
-                            count
-                        );
-                    }
-                    Err(e) => {
-                        self.token_owner_activity_available = false;
-                        tracing::warn!(
-                            "Token owner activity table '{}' unavailable; tokenAccounts filters disabled. Error: {}",
-                            token_owner_activity_table,
-                            e
-                        );
-                    }
+                    tracing::info!(
+                        "📊 Database initialized - {} table accessible",
+                        signature_statuses_table
+                    );
                 }
             }
-            ClickHouseStartupTableCheck::Exists => {
-                match self
-                    .with_http_query_timeout("startup_token_owner_activity_exists", async {
-                        self.read_one::<u64>(
-                            &format!("SELECT count() FROM {} WHERE 0", token_owner_activity_table),
-                            "create_tables",
-                        )
+
+            let token_owner_activity_table = &self.token_owner_activity_table;
+            match self.startup_table_check {
+                ClickHouseStartupTableCheck::Count => {
+                    match self
+                        .with_http_query_timeout("startup_token_owner_activity_count", async {
+                            self.read_one::<u64>(
+                                &format!("SELECT COUNT(*) FROM {}", token_owner_activity_table),
+                                "create_tables",
+                            )
+                            .await
+                            .map_err(|e| ProcessingError::database(e.to_string(), e))
+                        })
                         .await
-                        .map(|_| ())
-                        .map_err(|e| ProcessingError::database(e.to_string(), e))
-                    })
-                    .await
-                {
-                    Ok(()) => {
-                        self.token_owner_activity_available = true;
-                        tracing::info!(
-                            "📊 Database initialized - {} table accessible",
-                            token_owner_activity_table
-                        );
+                    {
+                        Ok(count) => {
+                            self.token_owner_activity_available = true;
+                            tracing::info!(
+                                "📊 Database initialized - {} table: {} rows",
+                                token_owner_activity_table,
+                                count
+                            );
+                        }
+                        Err(e) => {
+                            self.token_owner_activity_available = false;
+                            tracing::warn!(
+                                "Token owner activity table '{}' unavailable; tokenAccounts filters disabled. Error: {}",
+                                token_owner_activity_table,
+                                e
+                            );
+                        }
                     }
-                    Err(e) => {
-                        self.token_owner_activity_available = false;
-                        tracing::warn!(
-                            "Token owner activity table '{}' unavailable; tokenAccounts filters disabled. Error: {}",
-                            token_owner_activity_table,
-                            e
-                        );
+                }
+                ClickHouseStartupTableCheck::Exists => {
+                    match self
+                        .with_http_query_timeout("startup_token_owner_activity_exists", async {
+                            self.read_one::<u64>(
+                                &format!(
+                                    "SELECT count() FROM {} WHERE 0",
+                                    token_owner_activity_table
+                                ),
+                                "create_tables",
+                            )
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| ProcessingError::database(e.to_string(), e))
+                        })
+                        .await
+                    {
+                        Ok(()) => {
+                            self.token_owner_activity_available = true;
+                            tracing::info!(
+                                "📊 Database initialized - {} table accessible",
+                                token_owner_activity_table
+                            );
+                        }
+                        Err(e) => {
+                            self.token_owner_activity_available = false;
+                            tracing::warn!(
+                                "Token owner activity table '{}' unavailable; tokenAccounts filters disabled. Error: {}",
+                                token_owner_activity_table,
+                                e
+                            );
+                        }
                     }
                 }
             }
@@ -2097,8 +2110,10 @@ impl ClickHouseClient {
         }
 
         self.initialize_read_cancellation().await?;
-        self.discover_bucket_moduli().await?;
-        self.initialize_gsfa_hot_addresses().await;
+        if self.startup_key_tables {
+            self.discover_bucket_moduli().await?;
+            self.initialize_gsfa_hot_addresses().await;
+        }
 
         if !self.gsfa_hot_pubkeys.is_empty() && self.scope_shard_direct() {
             tracing::info!(

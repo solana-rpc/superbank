@@ -805,6 +805,11 @@ export default {
           text: 'Memory budget of the partition routing index, including build buffers.',
         }),
         opt('DISK_CACHE_SCHEMA_CHECK_INTERVAL_SECS', { type: 'u64 (seconds)', default: '300', text: 'How often the source schema fingerprint is rechecked.' }),
+        opt('DISK_CACHE_TABLES', {
+          type: 'all | blocks',
+          default: 'all',
+          text: 'Choose which tables the local cache fills. `blocks` keeps only `transactions` and `blocks_metadata`. Signature and address lookups bypass the disk cache. Changing this setting rebuilds the cache on startup.',
+        }),
         opt('DISK_CACHE_COMPACT_TRANSACTIONS_PARTS', {
           type: 'bool',
           default: 'false',

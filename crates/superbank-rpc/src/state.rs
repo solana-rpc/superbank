@@ -102,6 +102,12 @@ impl AppState {
         self.disk_cache.as_ref()?.get()
     }
 
+    /// The disk cache for signature and address reads; `None` when it holds only block tables.
+    #[cfg(feature = "disk-cache")]
+    pub(crate) fn key_disk_cache(&self) -> Option<&Arc<DiskCache>> {
+        self.disk_cache().filter(|disk| disk.serves_key_reads())
+    }
+
     /// Waits for a `class` hydration permit and records the wait under `method`.
     pub(crate) async fn acquire_hydration_permit(
         &self,

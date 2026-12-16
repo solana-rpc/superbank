@@ -1000,6 +1000,8 @@ Partition IDs appear only in diagnostic logs, not metric labels.
 
 Query-facing tables use `ReplacingMergeTree` by default. `blocks_metadata` can opt into the ClickHouse `Memory` engine with `DISK_CACHE_MEMORY_TABLES=blocks_metadata`. This mode requires explicit row and byte caps. Memory-engine coverage is reset after a local ClickHouse restart because those rows are not durable. No other query-facing table is accepted in the Memory allowlist in this release.
 
+`DISK_CACHE_TABLES=blocks` fills only `transactions` and `blocks_metadata`. The local ClickHouse then has no signature or address tables, and the cache runs no key index. getBlock, getBlockTime, getBlocks and getBlocksWithLimit read the cache as usual. getTransaction, getSignatureStatuses, getSignaturesForAddress and getTransactionsForAddress go to the primary. On mainnet the signature and address tables are about half of the cache bytes. A change of this option changes the schema fingerprint, so the next start rebuilds the cache.
+
 Run example:
 
 ```bash
@@ -1042,6 +1044,7 @@ Configuration:
 | `--disk-cache-background-query-concurrency` | `DISK_CACHE_BACKGROUND_QUERY_CONCURRENCY` | min(query concurrency, 8) | Concurrent local background reads (coverage reloads, fill count validation, signature-membership scans), range 1–64. A separate lane from interactive queries; the default does not grow when query concurrency is raised above 8. Index builds keep their own single-reader lanes. |
 | `--disk-cache-query-max-threads` | `DISK_CACHE_QUERY_MAX_THREADS` | `2` | ClickHouse execution threads per local interactive query, range 1–16. |
 | `--disk-cache-schema-check-interval-secs` | `DISK_CACHE_SCHEMA_CHECK_INTERVAL_SECS` | `300` | Source schema fingerprint check interval. |
+| `--disk-cache-tables` | `DISK_CACHE_TABLES` | `all` | `all` or `blocks`. `blocks` fills only the block tables; signature and address reads use the primary. A change rebuilds the cache. |
 | `--disk-cache-memory-tables` | `DISK_CACHE_MEMORY_TABLES` | empty | Comma-separated Memory-engine allowlist. Only `blocks_metadata` is accepted. |
 | `--disk-cache-memory-retain-slots` | `DISK_CACHE_MEMORY_RETAIN_SLOTS` | — | Required row cap when `blocks_metadata` uses Memory; must not exceed the main retention window. |
 | `--disk-cache-memory-max-bytes` | `DISK_CACHE_MEMORY_MAX_BYTES` | — | Required byte cap when `blocks_metadata` uses Memory. |

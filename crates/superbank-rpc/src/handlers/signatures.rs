@@ -203,7 +203,7 @@ pub(crate) async fn handle_get_signature_statuses(
     let mut history = HistoryAbsence::default();
     #[cfg(feature = "disk-cache")]
     let disk_statuses: HashMap<String, (u64, Option<Value>)> =
-        if let Some(disk) = state.disk_cache() {
+        if let Some(disk) = state.key_disk_cache() {
             let pending: Vec<(String, Signature)> = unique_valid
                 .iter()
                 .filter(|sig_str| !head_statuses.contains_key(*sig_str))
@@ -980,7 +980,7 @@ pub(crate) async fn handle_get_signatures_for_address(
     let mut route = RouteMetric::for_state("getSignaturesForAddress", state.as_ref());
     #[cfg(feature = "disk-cache")]
     let disk_request = state
-        .disk_cache()
+        .key_disk_cache()
         .map(|disk| (disk, disk.address_request_deadline()));
 
     let Some(mut params) = params.filter(|v| !v.is_empty()) else {

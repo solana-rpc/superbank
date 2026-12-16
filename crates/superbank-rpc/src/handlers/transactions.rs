@@ -716,7 +716,7 @@ pub(crate) async fn handle_get_transaction(
     #[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
     let mut disk_absent_span = None;
     #[cfg(feature = "disk-cache")]
-    if let Some(disk) = state.disk_cache() {
+    if let Some(disk) = state.key_disk_cache() {
         route.disk_cache_read();
         let lookup = disk.get_tx_detailed(signature, requested_slot).await;
         #[cfg(feature = "grpc-head-cache")]
@@ -1045,7 +1045,7 @@ pub(crate) async fn handle_get_transactions_for_address(
     let mut route = RouteMetric::for_state("getTransactionsForAddress", state.as_ref());
     #[cfg(feature = "disk-cache")]
     let disk_request = state
-        .disk_cache()
+        .key_disk_cache()
         .map(|disk| (disk, disk.address_request_deadline()));
 
     let Some(mut params) = params.filter(|v| !v.is_empty()) else {

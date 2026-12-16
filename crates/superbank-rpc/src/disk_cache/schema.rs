@@ -65,6 +65,8 @@ pub(crate) struct CacheSchemaConfig {
     /// Compact `transactions` parts (`DISK_CACHE_COMPACT_TRANSACTIONS_PARTS`). Applied with
     /// `ALTER` and deliberately excluded from `schema_fingerprint`: toggling it never rebuilds.
     pub(crate) compact_transactions_parts: bool,
+    /// Signature and address tables. Off, the cache holds only the block tables.
+    pub(crate) key_tables: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Row)]
@@ -384,6 +386,13 @@ pub(crate) async fn inspect_source_schema(
         )
         .await?,
     );
+    if !config.key_tables {
+        let fingerprint = schema_fingerprint(&tables, config);
+        return Ok(SourceSchemaSnapshot {
+            tables,
+            fingerprint,
+        });
+    }
     tables.push(
         inspect_table(
             source,
@@ -1142,6 +1151,7 @@ mod tests {
             memory_retain_slots: None,
             memory_max_bytes: None,
             compact_transactions_parts: true,
+            key_tables: true,
         }
     }
 
@@ -1248,6 +1258,19 @@ mod tests {
             assert!(layout_settings_sql(&table, &config, &supported).is_none());
             assert!(layout_settings_sql(&table, &off, &supported).is_none());
         }
+    }
+
+    #[test]
+    fn key_tables_flag_changes_the_fingerprint_only_through_the_table_list() {
+        let table = fixture_table();
+        let all = fixture_config(10_000);
+        let mut blocks = all.clone();
+        blocks.key_tables = false;
+        let tables = std::slice::from_ref(&table);
+        assert_eq!(
+            schema_fingerprint(tables, &all),
+            schema_fingerprint(tables, &blocks)
+        );
     }
 
     #[test]
