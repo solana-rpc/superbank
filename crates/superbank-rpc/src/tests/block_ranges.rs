@@ -3,8 +3,8 @@ use super::*;
 use axum::{Router, extract::Query};
 use std::collections::HashMap;
 
-struct Backend {
-    state: Arc<AppState>,
+pub(super) struct Backend {
+    pub(super) state: Arc<AppState>,
     queries: Arc<Mutex<Vec<String>>>,
     server: tokio::task::JoinHandle<()>,
 }
@@ -13,12 +13,20 @@ impl Backend {
         Self::with_options(slots, fail.then_some(0), Duration::ZERO).await
     }
     async fn with_options(slots: Vec<u64>, fail_after: Option<usize>, delay: Duration) -> Self {
+        Self::with_responder(move |sql| reply_rows(sql, &slots), fail_after, delay).await
+    }
+
+    pub(super) async fn with_responder(
+        reply: impl Fn(&str) -> Vec<u8> + Clone + Send + Sync + 'static,
+        fail_after: Option<usize>,
+        delay: Duration,
+    ) -> Self {
         let queries = Arc::new(Mutex::new(Vec::new()));
         let observed = queries.clone();
         let app = Router::new().fallback(
             move |Query(params): Query<HashMap<String, String>>, body: Bytes| {
                 let queries = observed.clone();
-                let slots = slots.clone();
+                let reply = reply.clone();
                 async move {
                     let sql = if body.is_empty() {
                         params.get("query").cloned().unwrap_or_default()
@@ -40,7 +48,7 @@ impl Backend {
                             b"injected failure".to_vec(),
                         );
                     }
-                    (StatusCode::OK, reply_rows(&sql, &slots))
+                    (StatusCode::OK, reply(&sql))
                 }
             },
         );
@@ -69,7 +77,7 @@ impl Backend {
             .unwrap();
         parse_json_rpc_response(response).await
     }
-    fn queries(&self) -> Vec<String> {
+    pub(super) fn queries(&self) -> Vec<String> {
         self.queries.lock().unwrap().clone()
     }
 }
@@ -79,7 +87,7 @@ impl Drop for Backend {
     }
 }
 
-fn reply_rows(sql: &str, slots: &[u64]) -> Vec<u8> {
+pub(super) fn reply_rows(sql: &str, slots: &[u64]) -> Vec<u8> {
     if sql.contains("ORDER BY slot DESC LIMIT 1") {
         return slots.last().unwrap_or(&0).to_le_bytes().to_vec();
     }

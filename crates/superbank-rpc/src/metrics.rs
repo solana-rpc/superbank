@@ -918,6 +918,8 @@ pub struct Metrics {
     #[cfg(feature = "grpc-head-cache")]
     head_cache_resume_slots: Family<HeadCacheResumeSlotLabels, Counter>,
     #[cfg(feature = "grpc-head-cache")]
+    head_cache_reconnect_anchor_seconds: Histogram,
+    #[cfg(feature = "grpc-head-cache")]
     head_cache_reconnect_usable_seconds: Family<HeadCacheResumeLabels, Histogram>,
 
     #[cfg(feature = "grpc-streaming")]
@@ -1158,6 +1160,8 @@ impl Metrics {
         let head_cache_resume_outcomes = Family::default();
         #[cfg(feature = "grpc-head-cache")]
         let head_cache_resume_slots = Family::default();
+        #[cfg(feature = "grpc-head-cache")]
+        let head_cache_reconnect_anchor_seconds = reconnect_usable_histogram();
         #[cfg(feature = "grpc-head-cache")]
         let head_cache_reconnect_usable_seconds =
             Family::new_with_constructor(reconnect_usable_histogram as fn() -> Histogram);
@@ -1699,8 +1703,13 @@ impl Metrics {
                 head_cache_resume_slots.clone(),
             );
             registry.register(
+                "head_cache_reconnect_anchor_seconds",
+                "Time from a gRPC head cache resubscribe to verification of the finalized anchor",
+                head_cache_reconnect_anchor_seconds.clone(),
+            );
+            registry.register(
                 "head_cache_reconnect_usable_seconds",
-                "Time from a gRPC head cache resubscribe to a trusted finalized tip, by resume outcome",
+                "Time from a gRPC head cache resubscribe to a current trusted finalized tip, by resume outcome",
                 head_cache_reconnect_usable_seconds.clone(),
             );
         }
@@ -2129,6 +2138,8 @@ impl Metrics {
             head_cache_resume_outcomes,
             #[cfg(feature = "grpc-head-cache")]
             head_cache_resume_slots,
+            #[cfg(feature = "grpc-head-cache")]
+            head_cache_reconnect_anchor_seconds,
             #[cfg(feature = "grpc-head-cache")]
             head_cache_reconnect_usable_seconds,
             #[cfg(feature = "grpc-streaming")]
@@ -3306,6 +3317,13 @@ pub(crate) fn head_cache_resume_slots_count(kind: &'static str) -> u64 {
         .head_cache_resume_slots
         .get_or_create(&HeadCacheResumeSlotLabels { kind })
         .get()
+}
+
+#[cfg(feature = "grpc-head-cache")]
+pub(crate) fn head_cache_reconnect_anchor(seconds: f64) {
+    metrics()
+        .head_cache_reconnect_anchor_seconds
+        .observe(seconds);
 }
 
 #[cfg(feature = "grpc-head-cache")]

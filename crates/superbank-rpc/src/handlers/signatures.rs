@@ -188,6 +188,8 @@ pub(crate) async fn handle_get_signature_statuses(
                 }
             }
             let ctx = context_slot.max(cache.latest_slot_at_least(commitment));
+            // During replay the context can be the ClickHouse slot, below replayed head slots.
+            head.retain(|_, (slot, _, _)| *slot <= ctx);
             (head, ctx)
         } else {
             (HashMap::new(), context_slot)
