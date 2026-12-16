@@ -14,7 +14,8 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    ClickHouseClient, ClickHouseClientOptions, current_time_millis, default_routing_policy,
+    BlockMetadataRecord, ClickHouseClient, ClickHouseClientOptions, current_time_millis,
+    default_routing_policy,
 };
 
 const URL_ENV: &str = "SUPERBANK_REWARDS_SIZE_CLICKHOUSE_TEST_URL";
@@ -31,8 +32,6 @@ async fn execute(http: &reqwest::Client, url: &str, sql: String) {
 }
 
 /// Creates a dedicated database holding one block row with `rewards` reward entries.
-/// Every array element is derived from its index, so the decoded row can be checked
-/// entry by entry without keeping a second copy.
 async fn reward_fixture(http: &reqwest::Client, url: &str, slot: u64, rewards: u64) -> String {
     let database = format!(
         "rewards_size_{}_{}_{rewards}",
@@ -48,6 +47,14 @@ async fn reward_fixture(http: &reqwest::Client, url: &str, slot: u64, rewards: u
             execute(http, url, statement.to_string()).await;
         }
     }
+    insert_block(http, url, &database, slot, rewards).await;
+    database
+}
+
+/// Inserts one block row with `rewards` reward entries. Every array element is derived
+/// from its index, so the decoded row can be checked entry by entry without keeping a
+/// second copy.
+async fn insert_block(http: &reqwest::Client, url: &str, database: &str, slot: u64, rewards: u64) {
     execute(
         http,
         url,
@@ -72,7 +79,6 @@ async fn reward_fixture(http: &reqwest::Client, url: &str, slot: u64, rewards: u
         ),
     )
     .await;
-    database
 }
 
 fn expected_type(i: usize) -> Option<&'static str> {
@@ -85,14 +91,9 @@ fn expected_type(i: usize) -> Option<&'static str> {
     }
 }
 
-async fn assert_reads_within_deadline(rewards: u64) {
-    let url = std::env::var(URL_ENV).unwrap_or_else(|_| panic!("set {URL_ENV}"));
-    let http = reqwest::Client::new();
-    let slot = 271_728_000;
-    let database = reward_fixture(&http, &url, slot, rewards).await;
-
+async fn client_for(url: &str, database: &str) -> ClickHouseClient {
     let mut client = ClickHouseClient::new(
-        &url,
+        url,
         "default",
         "default",
         "",
@@ -110,7 +111,7 @@ async fn assert_reads_within_deadline(rewards: u64) {
     // set LZ4 here to read the row as a deployed client does.
     client.set_http_client_for_tests(
         clickhouse::Client::default()
-            .with_url(&url)
+            .with_url(url)
             .with_database("default")
             .with_user("default")
             .with_compression(clickhouse::Compression::Lz4),
@@ -120,6 +121,15 @@ async fn assert_reads_within_deadline(rewards: u64) {
         .initialize_read_cancellation()
         .await
         .expect("fixture cancellation preflight");
+    client
+}
+
+async fn assert_reads_within_deadline(rewards: u64) {
+    let url = std::env::var(URL_ENV).unwrap_or_else(|_| panic!("set {URL_ENV}"));
+    let http = reqwest::Client::new();
+    let slot = 271_728_000;
+    let database = reward_fixture(&http, &url, slot, rewards).await;
+    let client = client_for(&url, &database).await;
 
     let started = Instant::now();
     let result = client.get_block_metadata_by_slot(slot, true).await;
@@ -133,7 +143,11 @@ async fn assert_reads_within_deadline(rewards: u64) {
         "{rewards} rewards: read in {elapsed:?}, {} bytes decoded",
         timings.decoded_bytes
     );
+    assert_block(&metadata, slot, rewards);
+    assert_within_ceiling(rewards, elapsed);
+}
 
+fn assert_block(metadata: &BlockMetadataRecord, slot: u64, rewards: u64) {
     assert_eq!(metadata.slot, slot);
     assert_eq!(metadata.parent_slot, slot - 1);
     assert_eq!(metadata.blockhash, [b'b'; 32]);
@@ -150,7 +164,20 @@ async fn assert_reads_within_deadline(rewards: u64) {
     assert_eq!(metadata.rewards_type.len(), n);
     assert_eq!(metadata.rewards_commission.len(), n);
     assert_eq!(metadata.rewards_commission_bps.len(), n);
-    for i in [0, 1, 2, 3, 5, 7, 14, 15, n / 2, n - 2, n - 1] {
+    let samples = [
+        0,
+        1,
+        2,
+        3,
+        5,
+        7,
+        14,
+        15,
+        n / 2,
+        n.saturating_sub(2),
+        n.saturating_sub(1),
+    ];
+    for i in samples.into_iter().filter(|&i| i < n) {
         let mut key = [b'k'; 32];
         key[..8].copy_from_slice(&(i as u64).to_le_bytes());
         assert_eq!(metadata.rewards_pubkey[i], key, "pubkey {i}");
@@ -166,6 +193,9 @@ async fn assert_reads_within_deadline(rewards: u64) {
         let bps = (i % 5 != 0).then_some((i % 10_001) as u16);
         assert_eq!(metadata.rewards_commission_bps[i], bps, "bps {i}");
     }
+}
+
+fn assert_within_ceiling(rewards: u64, elapsed: Duration) {
     // Well inside the deadline, not just under it: the read must not scale with the
     // square of the row size. A linear decode takes a fraction of a second here; one
     // that restarts the row on every chunk takes many seconds, and can run past the
@@ -188,4 +218,54 @@ async fn get_block_rewards_size_1_26m_reads_within_deadline() {
 #[ignore = "requires SUPERBANK_REWARDS_SIZE_CLICKHOUSE_TEST_URL pointing to local ClickHouse"]
 async fn get_block_rewards_size_1_39m_reads_within_deadline() {
     assert_reads_within_deadline(1_392_636).await;
+}
+
+/// The range read behind the gRPC block stream and the disk-cache filler, over a
+/// mainnet-size first block of an epoch and small neighbours on both sides.
+#[cfg(any(feature = "disk-cache", feature = "grpc-streaming"))]
+async fn assert_range_reads_within_deadline(rewards: u64) {
+    let url = std::env::var(URL_ENV).unwrap_or_else(|_| panic!("set {URL_ENV}"));
+    let http = reqwest::Client::new();
+    let slot = 271_728_000;
+    let database = reward_fixture(&http, &url, slot, rewards).await;
+    insert_block(&http, &url, &database, slot - 1, 3).await;
+    insert_block(&http, &url, &database, slot + 1, 2).await;
+    let client = client_for(&url, &database).await;
+
+    let started = Instant::now();
+    let result = client
+        .get_block_metadata_by_slot_range(slot - 1, slot + 1, READ_DEADLINE)
+        .await;
+    let elapsed = started.elapsed();
+    execute(&http, &url, format!("DROP DATABASE {database}")).await;
+
+    let (records, timings) = result.unwrap_or_else(|err| {
+        panic!("{rewards} rewards: range read failed after {elapsed:?}: {err}")
+    });
+    eprintln!(
+        "{rewards} rewards: range read in {elapsed:?}, {} bytes decoded",
+        timings.decoded_bytes
+    );
+    assert_eq!(timings.rows_returned, 3);
+    let [before, big, after] = records.as_slice() else {
+        panic!("expected 3 blocks, got {}", records.len());
+    };
+    assert_block(before, slot - 1, 3);
+    assert_block(big, slot, rewards);
+    assert_block(after, slot + 1, 2);
+    assert_within_ceiling(rewards, elapsed);
+}
+
+#[cfg(any(feature = "disk-cache", feature = "grpc-streaming"))]
+#[tokio::test]
+#[ignore = "requires SUPERBANK_REWARDS_SIZE_CLICKHOUSE_TEST_URL pointing to local ClickHouse"]
+async fn get_block_range_rewards_size_1_26m_reads_within_deadline() {
+    assert_range_reads_within_deadline(1_263_532).await;
+}
+
+#[cfg(any(feature = "disk-cache", feature = "grpc-streaming"))]
+#[tokio::test]
+#[ignore = "requires SUPERBANK_REWARDS_SIZE_CLICKHOUSE_TEST_URL pointing to local ClickHouse"]
+async fn get_block_range_rewards_size_1_39m_reads_within_deadline() {
+    assert_range_reads_within_deadline(1_392_636).await;
 }

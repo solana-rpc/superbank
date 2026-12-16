@@ -90,29 +90,6 @@ pub(crate) struct TransactionRow {
     pub(crate) meta_cost_units: Option<u64>,
 }
 
-#[cfg(any(feature = "disk-cache", feature = "grpc-streaming"))]
-#[derive(Deserialize, clickhouse::Row)]
-pub(crate) struct BlockMetadataRow {
-    pub(crate) slot: u64,
-    pub(crate) parent_slot: u64,
-    pub(crate) blockhash: Array<u8, 32>,
-    pub(crate) parent_blockhash: Array<u8, 32>,
-    pub(crate) block_time: Option<i64>,
-    pub(crate) block_height: Option<u64>,
-    pub(crate) executed_transaction_count: u64,
-    pub(crate) entry_count: u64,
-    pub(crate) rewards_present: bool,
-    pub(crate) rewards_pubkey: Vec<Array<u8, 32>>,
-    pub(crate) rewards_lamports: Vec<i64>,
-    pub(crate) rewards_post_balance: Vec<u64>,
-    pub(crate) rewards_type: Vec<Option<String>>,
-    pub(crate) rewards_commission: Vec<Option<u8>>,
-    pub(crate) rewards_commission_bps: Vec<Option<u16>>,
-    pub(crate) rewards_num_partitions: Option<u64>,
-    pub(crate) block_producer_time_nanos: Option<u64>,
-    pub(crate) block_user_agent: Option<ByteBuf>,
-}
-
 #[derive(Deserialize, clickhouse::Row)]
 pub(crate) struct BlockMetadataBaseRow {
     pub(crate) slot: u64,
@@ -680,29 +657,6 @@ pub(crate) async fn fetch_blockhash_height_row(
     };
 
     Ok((row_opt, timings))
-}
-
-#[cfg(any(feature = "disk-cache", feature = "grpc-streaming"))]
-pub(crate) fn map_block_metadata_row(row: BlockMetadataRow) -> BlockMetadataRecord {
-    BlockMetadataRecord {
-        slot: row.slot,
-        parent_slot: row.parent_slot,
-        blockhash: row.blockhash.0,
-        parent_blockhash: row.parent_blockhash.0,
-        block_time: row.block_time,
-        block_height: row.block_height,
-        executed_transaction_count: row.executed_transaction_count,
-        entry_count: row.entry_count,
-        rewards_present: row.rewards_present,
-        rewards_pubkey: row.rewards_pubkey.into_iter().map(|key| key.0).collect(),
-        rewards_lamports: row.rewards_lamports,
-        rewards_post_balance: row.rewards_post_balance,
-        rewards_type: row.rewards_type,
-        rewards_commission: row.rewards_commission,
-        rewards_commission_bps: row.rewards_commission_bps,
-        rewards_num_partitions: row.rewards_num_partitions,
-        footer: map_block_footer(row.block_producer_time_nanos, row.block_user_agent),
-    }
 }
 
 #[cfg(test)]

@@ -16,8 +16,8 @@
 //! an incomplete row only once the buffered bytes have doubled since the last attempt.
 //! Total decode work is then at most about twice the row size plus one chunk.
 //!
-//! The header is validated the way the crate validates a [`super::rows::BlockMetadataRow`]:
-//! every selected column must be known, present once and of a type the field accepts
+//! The header is validated the way the crate validates a `#[derive(Row)]` struct with
+//! these fields: every selected column must be known, present once and of a type the field accepts
 //! (`LowCardinality` is transparent; `bool` accepts `Bool` or `UInt8`). Unlike the crate,
 //! the columns may arrive in any order without a slower path.
 

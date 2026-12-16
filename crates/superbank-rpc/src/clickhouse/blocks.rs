@@ -34,8 +34,6 @@ use super::rows::{
     fetch_blockhash_height_row, map_block_accounts_transaction_row, map_block_full_transaction_row,
     map_block_metadata_base_row, map_block_signature_row,
 };
-#[cfg(any(feature = "disk-cache", feature = "grpc-streaming"))]
-use super::rows::{BlockMetadataRow, map_block_metadata_row};
 #[cfg(feature = "grpc-streaming")]
 use super::rows::{TransactionRow, map_transaction_row};
 use super::types::{
@@ -1362,7 +1360,7 @@ fn build_transaction_count_query(
 }
 
 /// The format `RowCursor` requests while row validation is on (the client default).
-/// Sending it from `fetch_bytes` keeps the request identical to `fetch::<BlockMetadataRow>()`.
+/// Sending it from `fetch_bytes` keeps the request identical to the `fetch::<T>()` it replaces.
 const ROW_BINARY_WITH_NAMES_AND_TYPES: &str = "RowBinaryWithNamesAndTypes";
 
 /// Reads block metadata rows with reward arrays and hands each to `on_row`, in response
@@ -1466,27 +1464,15 @@ async fn fetch_block_metadata_range(
     read_endpoint: &ReadEndpoint,
     query: &str,
 ) -> ProcessingResult<(Vec<BlockMetadataRecord>, QueryTimings)> {
-    let start = Instant::now();
-    let mut cursor = read_endpoint
-        .fetch::<BlockMetadataRow>(client, query, "fetch_block_metadata_range")
-        .await
-        .map_err(|e| ProcessingError::database(e.to_string(), e))?;
     let mut records = Vec::new();
-    while let Some(row) = cursor
-        .next()
-        .await
-        .map_err(|e| ProcessingError::database(e.to_string(), e))?
-    {
-        records.push(map_block_metadata_row(row));
-    }
-    let timings = QueryTimings {
-        elapsed_ms: start.elapsed().as_millis() as u64,
-        received_bytes: cursor.received_bytes(),
-        decoded_bytes: cursor.decoded_bytes(),
-        rows_read: Some(0),
-        rows_read_unknown: true,
-        rows_returned: records.len() as u64,
-    };
+    let timings = stream_block_metadata_rows(
+        client,
+        read_endpoint,
+        query,
+        "fetch_block_metadata_range",
+        |record| records.push(record),
+    )
+    .await?;
     Ok((records, timings))
 }
 
