@@ -13,6 +13,7 @@ mod inflation_cache;
 mod inflation_response_cache;
 #[cfg(feature = "disk-cache")]
 mod local_transaction;
+mod metadata_decode;
 mod owner_shard;
 mod queries;
 pub(crate) mod read_query;
@@ -24,6 +25,8 @@ mod types;
 mod util;
 pub mod verification;
 
+#[cfg(all(test, feature = "disk-cache", feature = "grpc-head-cache"))]
+pub(crate) use cache::SignatureSlotCache;
 #[cfg(feature = "disk-cache")]
 pub(crate) use client::{CacheAdmissionBusy, ClickHouseTableNames};
 pub use client::{ClickHouseClient, ClickHouseClientOptions, InflationRewardQueryLimits};
@@ -40,9 +43,11 @@ pub use types::{
     TransactionsForAddressQuery,
 };
 
+#[cfg(all(feature = "disk-cache", feature = "grpc-head-cache"))]
+pub(crate) use types::PrimaryTransactionRead;
 pub(crate) use types::{
-    InflationRewardLookupOutcome, InflationRewardRecord, ResolvedSignatureFilter, SignatureSlot,
-    SlotBoundary,
+    InflationRewardLookupOutcome, InflationRewardRecord, ResolvedSignatureFilter,
+    SignatureLookupSource, SignatureSlot, SlotBoundary,
 };
 
 pub(crate) use gsfa::{GsfaCursor, GsfaMissingCursor, InlineGsfaPage};
@@ -56,6 +61,8 @@ pub(crate) use util::transient_shard_local_error_reason;
 pub(crate) use util::extract_memo;
 #[cfg(feature = "disk-cache")]
 pub(crate) use util::parse_err_json;
+#[cfg(feature = "disk-cache")]
+pub(crate) use util::{GsfaFallbackMode, gsfa_fallback_mode};
 
 #[cfg(all(test, feature = "disk-cache"))]
 pub(crate) use local_transaction::build_fused_transaction_query;

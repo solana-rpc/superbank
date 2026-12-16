@@ -70,6 +70,12 @@ pub(crate) struct AppState {
         allow(dead_code)
     )]
     pub(crate) status_history_cache: StatusHistoryCache,
+    /// Primary null answers for unpinned getTransaction requests (disabled unless sized).
+    #[cfg_attr(
+        not(all(feature = "disk-cache", feature = "grpc-head-cache")),
+        allow(dead_code)
+    )]
+    pub(crate) transaction_history_cache: StatusHistoryCache,
     pub(crate) epoch_schedule: EpochSchedule,
     #[cfg(feature = "grpc-head-cache")]
     pub(crate) head_cache: Option<Arc<HeadCache>>,
@@ -94,6 +100,12 @@ impl AppState {
     #[cfg(feature = "disk-cache")]
     pub(crate) fn disk_cache(&self) -> Option<&Arc<DiskCache>> {
         self.disk_cache.as_ref()?.get()
+    }
+
+    /// The disk cache for signature and address reads; `None` when it holds only block tables.
+    #[cfg(feature = "disk-cache")]
+    pub(crate) fn key_disk_cache(&self) -> Option<&Arc<DiskCache>> {
+        self.disk_cache().filter(|disk| disk.serves_key_reads())
     }
 
     /// Waits for a `class` hydration permit and records the wait under `method`.
@@ -121,11 +133,26 @@ impl AppState {
         }
 
         let slot = self
+            .clickhouse_context_slot(operation, min_commitment)
+            .await?;
+        Ok((slot, LatestSlotSource::ClickHouse))
+    }
+
+    pub(crate) async fn clickhouse_context_slot(
+        &self,
+        operation: &'static str,
+        commitment: CommitmentLevel,
+    ) -> Result<u64, ProcessingError> {
+        let slot = self
             .latest_slot_cache
             .get_or_refresh(&self.clickhouse)
             .await?;
-        metrics::slot_source(operation, "clickhouse", commitment_label(min_commitment));
-        Ok((slot, LatestSlotSource::ClickHouse))
+        #[cfg(feature = "grpc-head-cache")]
+        if let Some(cache) = &self.head_cache {
+            cache.note_fallback(commitment, slot, None);
+        }
+        metrics::slot_source(operation, "clickhouse", commitment_label(commitment));
+        Ok(slot)
     }
 }
 

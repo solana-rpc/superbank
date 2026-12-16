@@ -4445,7 +4445,7 @@
               "transformations": []
             }
           },
-          "description": "Holes remaining within the configured disk-cache retention window.",
+          "description": "Holes remaining between the disk-cache backfill floor and the tip. The byte budget raises that floor while it binds.",
           "id": 35,
           "links": [],
           "title": "Backfill remaining",

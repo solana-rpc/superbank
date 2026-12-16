@@ -467,12 +467,15 @@ pub(super) fn config(url: String, database: String) -> DiskCacheConfig {
         eviction_safe_hits: true,
         status_span_query: true,
         compact_transactions_parts: false,
+        key_tables: true,
         gsfa_race_primary: true,
         // Equal to get_tx_timeout: the unknown-membership gate is a no-op unless a test sets it.
         get_tx_unknown_timeout: Duration::from_secs(2),
         address_query_timeout: Duration::from_millis(100),
         gsfa_empty_watermark_ttl: Duration::ZERO,
         gsfa_empty_watermark_max_entries: 1,
+        gsfa_below_floor_ttl: Duration::ZERO,
+        gsfa_below_floor_max_bytes: 0,
         key_index_max_memory_bytes: 128 * 1024 * 1024,
         query_concurrency: 2,
         background_query_concurrency: 2,
@@ -1457,9 +1460,20 @@ mod agave43;
 
 mod gsfa_cursor_watermark;
 
+mod gsfa_below_floor;
+
+mod block_tables;
+
 mod part_layout;
+
+mod byte_budget;
+
+mod memory_window;
 
 mod status_span;
 
 #[cfg(feature = "grpc-head-cache")]
 mod status_history;
+
+#[cfg(feature = "grpc-head-cache")]
+mod transaction_history;

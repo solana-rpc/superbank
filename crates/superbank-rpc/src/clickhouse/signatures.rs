@@ -23,7 +23,7 @@ use super::read_query::admission;
 use super::sharding::{
     ClusterRow, ShardTopology, derive_local_table_name, escape_clickhouse_string,
 };
-use super::types::{QueryTimings, SignatureSlot, SignatureStatusRecord};
+use super::types::{QueryTimings, SignatureLookupSource, SignatureSlot, SignatureStatusRecord};
 use super::util::{
     append_max_execution_time_setting, build_select_settings_clause, parse_err_json,
     transient_shard_local_error_reason,
@@ -329,12 +329,13 @@ impl ClickHouseClient {
 
         self.get_signature_slot_by_signature_bytes(signature_bytes)
             .await
+            .map(|(position, timings, _)| (position, timings))
     }
 
     pub(crate) async fn get_signature_slot_by_signature_bytes(
         &self,
         signature_bytes: SignatureBytes,
-    ) -> ProcessingResult<(Option<SignatureSlot>, QueryTimings)> {
+    ) -> ProcessingResult<(Option<SignatureSlot>, QueryTimings, SignatureLookupSource)> {
         let signature_hash = cityhash64(signature_bytes.as_ref());
         let sig_bucket = signature_hash % self.signatures_bucket_modulus();
         let signature_literal = signature_literal(signature_bytes.as_ref());
@@ -346,7 +347,8 @@ impl ClickHouseClient {
                     sig_bucket,
                     &signature_literal,
                 )
-                .await;
+                .await
+                .map(|(position, timings)| (position, timings, SignatureLookupSource::Primary));
         }
 
         self.get_signature_slot_cached(
@@ -364,7 +366,7 @@ impl ClickHouseClient {
         signature_hash: u64,
         sig_bucket: u64,
         signature_literal: &str,
-    ) -> ProcessingResult<(Option<SignatureSlot>, QueryTimings)> {
+    ) -> ProcessingResult<(Option<SignatureSlot>, QueryTimings, SignatureLookupSource)> {
         let call_start = Instant::now();
         let mut waited = false;
 
@@ -387,7 +389,7 @@ impl ClickHouseClient {
                     } else {
                         QueryTimings::zero()
                     };
-                    return Ok((value, timings));
+                    return Ok((value, timings, SignatureLookupSource::SlotCache));
                 }
                 CacheStart::Wait(wait) => {
                     waited = true;
@@ -405,7 +407,7 @@ impl ClickHouseClient {
                     match result {
                         Ok((value, timings)) => {
                             leader.finish(value).await;
-                            return Ok((value, timings));
+                            return Ok((value, timings, SignatureLookupSource::Primary));
                         }
                         Err(err) => {
                             leader.fail().await;

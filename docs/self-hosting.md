@@ -629,7 +629,7 @@ Methods served from disk when covered: `getBlock`, `getBlocks`, `getBlocksWithLi
 
 The source ClickHouse user needs read access to the copied tables and their metadata. The local ClickHouse user needs permission to create and drop the dedicated database, create and alter its tables, and read and insert its data. The local HTTP endpoint must use `localhost` or a loopback IP. It can use a different port when the source ClickHouse server is on the same host.
 
-The local database is semi-ephemeral. Superbank marks databases that it owns and refuses to modify a nonempty unmarked database. A source schema change rebuilds only a marked cache database. `DISK_CACHE_RETAIN_SLOTS` is required. The forwarder fills backward to the configured retention floor when the cache starts partially filled or the retention window increases. `DISK_CACHE_MAX_BYTES` enforces the primary cache database's active-part budget after each fill by evicting complete old partitions; it can purge the newest partition and mark the cache unready when no retained partition fits. Retention drops complete old slot partitions.
+The local database is semi-ephemeral. Superbank marks databases that it owns and refuses to modify a nonempty unmarked database. A source schema change rebuilds only a marked cache database. `DISK_CACHE_RETAIN_SLOTS` is required. The forwarder fills backward to the configured retention floor when the cache starts partially filled or the retention window increases. `DISK_CACHE_MAX_BYTES` enforces the primary cache database's active-part budget after each fill by evicting complete old partitions; it can purge the newest partition and mark the cache unready when no retained partition fits. While the budget binds, the forwarder does not backfill below the oldest retained slot; a restart measures the budget again. Retention drops complete old slot partitions.
 
 ```bash
 # Build with the independent disk-cache feature
@@ -655,6 +655,7 @@ Key configuration options:
 | `--disk-cache-retain-slots` | `DISK_CACHE_RETAIN_SLOTS` | — | Finalized slots to retain; required when enabled |
 | `--disk-cache-max-bytes` | `DISK_CACHE_MAX_BYTES` | `0` | Enforced active-part budget for the primary cache database; `0` means unlimited. A too-small budget can purge the newest partition and leave the cache unready. |
 | `--disk-cache-partition-slots` | `DISK_CACHE_PARTITION_SLOTS` | automatic | Width of local slot partitions |
+| `--disk-cache-tables` | `DISK_CACHE_TABLES` | `all` | `blocks` caches only the block tables for a getBlock-only server; a change rebuilds the cache |
 | `--disk-cache-memory-tables` | `DISK_CACHE_MEMORY_TABLES` | empty | Memory-engine allowlist; only `blocks_metadata` is accepted |
 | `--disk-cache-block-index-enabled` | `DISK_CACHE_BLOCK_INDEX_ENABLED` | `false` | Durable block-time history plus a bounded in-process read tier; requires `DISK_CACHE_BLOCK_INDEX_MAX_MEMORY_BYTES` |
 | `--disk-cache-block-index-max-memory-bytes` | `DISK_CACHE_BLOCK_INDEX_MAX_MEMORY_BYTES` | — | Required memory budget; must fit one 8,125,000-byte segment |

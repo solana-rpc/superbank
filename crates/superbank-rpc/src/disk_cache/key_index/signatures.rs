@@ -316,6 +316,9 @@ impl DiskCache {
         start: u64,
         end: u64,
     ) {
+        if !self.serves_key_reads() {
+            return;
+        }
         let result = tokio::time::timeout(
             self.inner.cfg.query_timeout,
             self.update_signature_range(start, end),

@@ -406,6 +406,24 @@ fn head_proof_miss_response(
     Some(json_rpc_error_response(id.clone(), code, message, None))
 }
 
+fn reject_low_context(
+    route: &mut RouteMetric,
+    id: &Value,
+    minimum: Option<u64>,
+    slot: u64,
+) -> Option<Response> {
+    if slot >= minimum? {
+        return None;
+    }
+    route.rpc_error();
+    Some(json_rpc_error_response(
+        id.clone(),
+        JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED as i32,
+        "Minimum context slot has not been reached",
+        Some(json!({ "contextSlot": slot })),
+    ))
+}
+
 pub(crate) async fn handle_get_block_height(
     state: Arc<AppState>,
     id: Value,
@@ -481,86 +499,52 @@ pub(crate) async fn handle_get_block_height(
         }
     }
 
-    let mut clickhouse_context_slot_opt = None;
-    if let Some(min_context_slot) = config.min_context_slot {
-        let (context_slot, context_source) = match state
-            .resolve_latest_slot_with_source("get_block_height_min_context", commitment.commitment)
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                metrics::backend_error("get_latest_finalized_slot");
-                error!(
-                    "Failed to fetch latest slot for minContextSlot check: {}",
-                    e
+    #[cfg(feature = "grpc-head-cache")]
+    if let Some(cache) = &state.head_cache {
+        route.head_cache_read();
+        if let Some((slot, height)) = cache.latest_block_height_at_least(commitment.commitment) {
+            route.source_head_cache();
+            if config.min_context_slot.is_some() {
+                metrics::slot_source(
+                    "get_block_height_min_context",
+                    "head",
+                    crate::state::commitment_label(commitment.commitment),
                 );
-                return Ok(json_rpc_internal_error_response(id));
             }
-        };
-
-        match context_source {
-            LatestSlotSource::ClickHouse => {
-                clickhouse_context_slot_opt = Some(context_slot);
-                route.source_clickhouse();
+            if let Some(response) =
+                reject_low_context(&mut route, &id, config.min_context_slot, slot)
+            {
+                return Ok(response);
             }
-            #[cfg(feature = "grpc-head-cache")]
-            LatestSlotSource::HeadCache => route.source_head_cache(),
-        }
-
-        if context_slot < min_context_slot {
-            route.rpc_error();
-            return Ok(json_rpc_error_response(
-                id,
-                JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED as i32,
-                "Minimum context slot has not been reached",
-                Some(json!({ "contextSlot": context_slot })),
-            ));
+            route.success();
+            return Ok(json_rpc_success_response(id, json!(height)));
         }
     }
 
-    let head_height_opt: Option<u64> = {
-        #[cfg(feature = "grpc-head-cache")]
-        {
-            if let Some(cache) = state.head_cache.as_ref() {
-                route.head_cache_read();
-                cache.latest_block_height_at_least(commitment.commitment)
-            } else {
-                None
-            }
-        }
-        #[cfg(not(feature = "grpc-head-cache"))]
-        {
-            None
-        }
-    };
-
-    if let Some(head_height) = head_height_opt {
-        #[cfg(feature = "grpc-head-cache")]
-        route.source_head_cache();
-        route.success();
-        return Ok(json_rpc_success_response(id, json!(head_height)));
-    }
-
-    let clickhouse_slot = if let Some(slot) = clickhouse_context_slot_opt {
-        slot
+    route.source_clickhouse();
+    let slot = if config.min_context_slot.is_some() {
+        state
+            .clickhouse_context_slot("get_block_height_min_context", commitment.commitment)
+            .await
     } else {
-        match state
+        state
             .latest_slot_cache
             .get_or_refresh(&state.clickhouse)
             .await
-        {
-            Ok(slot) => slot,
-            Err(e) => {
-                metrics::backend_error("get_latest_finalized_slot");
-                error!(
-                    "Failed to fetch latest slot for getBlockHeight ClickHouse fallback: {}",
-                    e
-                );
-                return Ok(json_rpc_internal_error_response(id));
-            }
+    };
+    let clickhouse_slot = match slot {
+        Ok(slot) => slot,
+        Err(e) => {
+            metrics::backend_error("get_latest_finalized_slot");
+            error!("Failed to fetch latest slot for getBlockHeight: {e}");
+            return Ok(json_rpc_internal_error_response(id));
         }
     };
-
+    if let Some(response) =
+        reject_low_context(&mut route, &id, config.min_context_slot, clickhouse_slot)
+    {
+        return Ok(response);
+    }
     let clickhouse_height_opt = match state
         .latest_block_height_cache
         .get_or_refresh(clickhouse_slot, &state.clickhouse)
@@ -576,14 +560,16 @@ pub(crate) async fn handle_get_block_height(
             return Ok(json_rpc_internal_error_response(id));
         }
     };
-    route.source_clickhouse();
-
     let Some(height) = clickhouse_height_opt else {
         route.source_none();
         error!(slot = clickhouse_slot, "Block height unavailable");
         return Ok(json_rpc_internal_error_response(id));
     };
 
+    #[cfg(feature = "grpc-head-cache")]
+    if let Some(cache) = &state.head_cache {
+        cache.note_fallback(commitment.commitment, clickhouse_slot, Some(height));
+    }
     route.success();
     Ok(json_rpc_success_response(id, json!(height)))
 }
@@ -830,7 +816,13 @@ pub(crate) async fn handle_get_transaction_count(
 
     let context_slot = count_plan.context_slot();
     match &count_plan {
-        TransactionCountPlan::ClickHouseThroughSlot { .. } => route.source_clickhouse(),
+        TransactionCountPlan::ClickHouseThroughSlot { .. } => {
+            #[cfg(feature = "grpc-head-cache")]
+            if let Some(cache) = &state.head_cache {
+                cache.note_fallback(commitment.commitment, context_slot, None);
+            }
+            route.source_clickhouse();
+        }
         #[cfg(feature = "grpc-head-cache")]
         TransactionCountPlan::ClickHouseBeforeSlotPlusHead { .. } => {
             route.source_head_cache();
@@ -896,6 +888,84 @@ pub(crate) async fn handle_get_transaction_count(
     let mut resp = json_rpc_success_response(id, json!(transaction_count));
     add_downstream_header(&mut resp, &timings);
     Ok(resp)
+}
+
+struct BlockhashTip {
+    slot: u64,
+    hash: [u8; 32],
+    height: u64,
+    timings: Option<QueryTimings>,
+}
+
+/// Resolve slot, hash and height together so a reconnect cannot mix two sources.
+async fn blockhash_tip(
+    state: &AppState,
+    route: &mut RouteMetric,
+    id: &Value,
+    operation: &'static str,
+    config: &GetLatestBlockhashConfig,
+) -> Result<BlockhashTip, Box<Response>> {
+    let commitment = config.commitment.unwrap_or_default().commitment;
+    #[cfg(feature = "grpc-head-cache")]
+    if let Some(cache) = &state.head_cache {
+        route.head_cache_read();
+        if let Some((slot, hash, height)) = cache.latest_blockhash_info_at_least(commitment) {
+            route.source_head_cache();
+            if let Some(response) = reject_low_context(route, id, config.min_context_slot, slot) {
+                return Err(Box::new(response));
+            }
+            return Ok(BlockhashTip {
+                slot,
+                hash,
+                height,
+                timings: None,
+            });
+        }
+    }
+
+    route.source_clickhouse();
+    let slot = state
+        .clickhouse_context_slot(operation, commitment)
+        .await
+        .map_err(|e| {
+            metrics::backend_error("get_latest_finalized_slot");
+            error!(operation, "Failed to fetch latest slot: {e}");
+            Box::new(json_rpc_internal_error_response(id.clone()))
+        })?;
+    if let Some(response) = reject_low_context(route, id, config.min_context_slot, slot) {
+        return Err(Box::new(response));
+    }
+    let (row, timings) = state
+        .clickhouse
+        .get_blockhash_height_by_slot(slot)
+        .await
+        .map_err(|e| {
+            metrics::backend_error("get_blockhash_height_by_slot");
+            error!(
+                operation,
+                slot, "Failed to query ClickHouse for blockhash and height: {e}"
+            );
+            Box::new(json_rpc_internal_error_response(id.clone()))
+        })?;
+    let Some((hash, Some(height))) = row else {
+        error!(
+            operation,
+            slot, "Latest blockhash or block height unavailable"
+        );
+        let mut response = json_rpc_internal_error_response(id.clone());
+        add_downstream_header(&mut response, &timings);
+        return Err(Box::new(response));
+    };
+    #[cfg(feature = "grpc-head-cache")]
+    if let Some(cache) = &state.head_cache {
+        cache.note_fallback(commitment, slot, Some(height));
+    }
+    Ok(BlockhashTip {
+        slot,
+        hash,
+        height,
+        timings: Some(timings),
+    })
 }
 
 pub(crate) async fn handle_get_latest_blockhash(
@@ -974,119 +1044,20 @@ pub(crate) async fn handle_get_latest_blockhash(
         }
     }
 
-    let head_candidate = {
-        #[cfg(feature = "grpc-head-cache")]
-        {
-            if let Some(cache) = state.head_cache.as_ref() {
-                route.head_cache_read();
-                cache.latest_blockhash_info_at_least(commitment.commitment)
-            } else {
-                None
-            }
-        }
-        #[cfg(not(feature = "grpc-head-cache"))]
-        {
-            None
-        }
+    let tip = match blockhash_tip(&state, &mut route, &id, "get_latest_blockhash", &config).await {
+        Ok(tip) => tip,
+        Err(response) => return Ok(*response),
     };
-
-    #[cfg(feature = "grpc-head-cache")]
-    let head_context_source = LatestSlotSource::HeadCache;
-    #[cfg(not(feature = "grpc-head-cache"))]
-    let head_context_source = LatestSlotSource::ClickHouse;
-
-    let (context_slot, use_head, context_source) = if let Some((head_slot, _, _)) = head_candidate {
-        (head_slot, true, head_context_source)
-    } else {
-        let (slot, source) = match state
-            .resolve_latest_slot_with_source("get_latest_blockhash", commitment.commitment)
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                metrics::backend_error("get_latest_finalized_slot");
-                error!("Failed to fetch latest slot for getLatestBlockhash: {}", e);
-                return Ok(json_rpc_internal_error_response(id));
-            }
-        };
-        (slot, false, source)
-    };
-    if use_head {
-        #[cfg(feature = "grpc-head-cache")]
-        route.source_head_cache();
-    } else {
-        match context_source {
-            LatestSlotSource::ClickHouse => route.source_clickhouse(),
-            #[cfg(feature = "grpc-head-cache")]
-            LatestSlotSource::HeadCache => route.source_head_cache(),
-        }
-    }
-
-    if let Some(min_context_slot) = config.min_context_slot
-        && context_slot < min_context_slot
-    {
-        route.rpc_error();
-        return Ok(json_rpc_error_response(
-            id,
-            JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED as i32,
-            "Minimum context slot has not been reached",
-            Some(json!({ "contextSlot": context_slot })),
-        ));
-    }
-
-    let (blockhash_bytes, block_height, timings_opt): ([u8; 32], u64, Option<QueryTimings>) =
-        if use_head {
-            let (_slot, blockhash, block_height) =
-                head_candidate.expect("use_head implies head_candidate");
-            (blockhash, block_height, None)
-        } else {
-            route.source_clickhouse();
-            let (row_opt, timings) = match state
-                .clickhouse
-                .get_blockhash_height_by_slot(context_slot)
-                .await
-            {
-                Ok(result) => result,
-                Err(e) => {
-                    metrics::backend_error("get_blockhash_height_by_slot");
-                    error!(
-                        "Failed to query ClickHouse for blockhash/height at slot {}: {}",
-                        context_slot, e
-                    );
-                    return Ok(json_rpc_internal_error_response(id));
-                }
-            };
-
-            let Some((blockhash, block_height_opt)) = row_opt else {
-                error!(slot = context_slot, "Latest blockhash unavailable");
-                let mut resp = json_rpc_internal_error_response(id);
-                add_downstream_header(&mut resp, &timings);
-                return Ok(resp);
-            };
-
-            let Some(block_height) = block_height_opt else {
-                error!(slot = context_slot, "Latest block height unavailable");
-                let mut resp = json_rpc_internal_error_response(id);
-                add_downstream_header(&mut resp, &timings);
-                return Ok(resp);
-            };
-
-            (blockhash, block_height, Some(timings))
-        };
-
-    let blockhash = Hash::from(blockhash_bytes).to_string();
-    let last_valid_block_height = block_height.saturating_add(MAX_PROCESSING_AGE as u64);
-
     let result = GetLatestBlockhashResult {
-        context: RpcContextSlot { slot: context_slot },
+        context: RpcContextSlot { slot: tip.slot },
         value: GetLatestBlockhashValue {
-            blockhash,
-            last_valid_block_height,
+            blockhash: Hash::from(tip.hash).to_string(),
+            last_valid_block_height: tip.height.saturating_add(MAX_PROCESSING_AGE as u64),
         },
     };
 
     let mut resp = json_rpc_success_response(id, result);
-    if let Some(timings) = timings_opt {
+    if let Some(timings) = tip.timings {
         add_downstream_header(&mut resp, &timings);
     }
     route.success();
@@ -1184,115 +1155,24 @@ pub(crate) async fn handle_is_blockhash_valid(
         }
     }
 
-    let head_candidate = {
-        #[cfg(feature = "grpc-head-cache")]
-        {
-            if let Some(cache) = state.head_cache.as_ref() {
-                route.head_cache_read();
-                cache.latest_blockhash_info_at_least(commitment.commitment)
-            } else {
-                None
-            }
-        }
-        #[cfg(not(feature = "grpc-head-cache"))]
-        {
-            None
-        }
+    let tip = match blockhash_tip(&state, &mut route, &id, "is_blockhash_valid", &config).await {
+        Ok(tip) => tip,
+        Err(response) => return Ok(*response),
     };
+    let context_slot = tip.slot;
+    let min_block_height = tip.height.saturating_sub(MAX_PROCESSING_AGE as u64);
+
     #[cfg(feature = "grpc-head-cache")]
-    let head_context_source = LatestSlotSource::HeadCache;
-    #[cfg(not(feature = "grpc-head-cache"))]
-    let head_context_source = LatestSlotSource::ClickHouse;
-
-    let (context_slot, use_head, context_source) = if let Some((head_slot, _, _)) = head_candidate {
-        (head_slot, true, head_context_source)
-    } else {
-        let (slot, source) = match state
-            .resolve_latest_slot_with_source("is_blockhash_valid", commitment.commitment)
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                metrics::backend_error("get_latest_finalized_slot");
-                error!("Failed to fetch latest slot for isBlockhashValid: {}", e);
-                return Ok(json_rpc_internal_error_response(id));
-            }
-        };
-        (slot, false, source)
-    };
-    if use_head {
-        #[cfg(feature = "grpc-head-cache")]
-        route.source_head_cache();
-    } else {
-        match context_source {
-            LatestSlotSource::ClickHouse => route.source_clickhouse(),
-            #[cfg(feature = "grpc-head-cache")]
-            LatestSlotSource::HeadCache => route.source_head_cache(),
-        }
-    }
-
-    if let Some(min_context_slot) = config.min_context_slot
-        && context_slot < min_context_slot
+    if tip.timings.is_none()
+        && let Some(cache) = state.head_cache.as_ref()
     {
-        route.rpc_error();
-        return Ok(json_rpc_error_response(
-            id,
-            JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED as i32,
-            "Minimum context slot has not been reached",
-            Some(json!({ "contextSlot": context_slot })),
-        ));
-    }
-
-    let current_block_height = if use_head {
-        let (_slot, _blockhash, block_height): (u64, [u8; 32], u64) =
-            head_candidate.expect("use_head implies head_candidate");
-        block_height
-    } else {
-        route.source_clickhouse();
-        let (row_opt, timings) = match state
-            .clickhouse
-            .get_blockhash_height_by_slot(context_slot)
-            .await
-        {
-            Ok(result) => result,
-            Err(e) => {
-                metrics::backend_error("get_blockhash_height_by_slot");
-                error!(
-                    "Failed to query ClickHouse for block height at slot {}: {}",
-                    context_slot, e
-                );
-                return Ok(json_rpc_internal_error_response(id));
-            }
-        };
-        let Some((_blockhash, height_opt)) = row_opt else {
-            error!(
-                slot = context_slot,
-                "Block height unavailable for isBlockhashValid"
-            );
-            let mut resp = json_rpc_internal_error_response(id);
-            add_downstream_header(&mut resp, &timings);
-            return Ok(resp);
-        };
-        let Some(height) = height_opt else {
-            error!(
-                slot = context_slot,
-                "Block height unavailable for isBlockhashValid"
-            );
-            let mut resp = json_rpc_internal_error_response(id);
-            add_downstream_header(&mut resp, &timings);
-            return Ok(resp);
-        };
-        height
-    };
-
-    let min_block_height = current_block_height.saturating_sub(MAX_PROCESSING_AGE as u64);
-
-    #[cfg(feature = "grpc-head-cache")]
-    if let Some(cache) = state.head_cache.as_ref() {
         route.head_cache_read();
-        if let Some(valid) =
-            cache.blockhash_valid_at_least(blockhash_bytes, min_block_height, commitment.commitment)
-        {
+        if let Some(valid) = cache.blockhash_valid_at_least(
+            blockhash_bytes,
+            min_block_height,
+            context_slot,
+            commitment.commitment,
+        ) {
             route.source_head_cache();
             route.success();
             let result = IsBlockhashValidResult {
@@ -1929,7 +1809,7 @@ fn get_block_slot_age(state: &AppState, slot: u64) -> Result<u64, &'static str> 
     let head_tip = state
         .head_cache
         .as_ref()
-        .map_or(0, |cache| cache.latest_slot());
+        .map_or(0, |cache| cache.processed_tip());
     #[cfg(not(feature = "grpc-head-cache"))]
     let head_tip = 0;
     let cache = &state.latest_slot_cache;
@@ -2333,7 +2213,7 @@ pub(crate) async fn handle_get_block_time(
     if let Some(cache) = state.head_cache.as_ref() {
         route.head_cache_read();
 
-        let head_tip = cache.latest_slot();
+        let head_tip = cache.processed_tip();
         if head_tip > 0 && slot > head_tip {
             route.not_found();
             return Ok(json_rpc_error_response(
@@ -2417,6 +2297,10 @@ pub(crate) async fn handle_get_block_time(
 
     let mut resp = match block_time_opt {
         Some(block_time) => {
+            #[cfg(feature = "grpc-head-cache")]
+            if let Some(cache) = &state.head_cache {
+                cache.note_fallback(CommitmentLevel::Processed, slot, None);
+            }
             route.success();
             match block_time {
                 Some(value) => json_rpc_success_response(id, json!(value)),

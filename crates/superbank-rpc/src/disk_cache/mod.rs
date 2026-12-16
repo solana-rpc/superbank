@@ -30,6 +30,7 @@ use crate::solana_sdk;
 pub(crate) mod block_index;
 pub(crate) mod coverage;
 pub(crate) mod filler;
+pub(crate) mod gsfa_below_floor;
 // Used by the head-cache getSignaturesForAddress path only.
 #[cfg_attr(not(feature = "grpc-head-cache"), allow(dead_code))]
 pub(crate) mod gsfa_watermark;
@@ -101,6 +102,8 @@ pub(crate) struct DiskCacheConfig {
     pub(crate) status_span_query: bool,
     /// Compact `transactions` part layout (`DISK_CACHE_COMPACT_TRANSACTIONS_PARTS`).
     pub(crate) compact_transactions_parts: bool,
+    /// Signature and address tables (`DISK_CACHE_TABLES=all`). Off, only block tables fill.
+    pub(crate) key_tables: bool,
     /// Race the local getSignaturesForAddress page against the primary (`GSFA_RACE_PRIMARY`).
     pub(crate) gsfa_race_primary: bool,
     /// Local getTransaction budget while the signature index has many unknown-membership
@@ -110,6 +113,9 @@ pub(crate) struct DiskCacheConfig {
     /// getSignaturesForAddress empty-address watermark TTL; zero disables it.
     pub(crate) gsfa_empty_watermark_ttl: Duration,
     pub(crate) gsfa_empty_watermark_max_entries: usize,
+    /// Serial getSignaturesForAddress below-floor page cache; a zero TTL or byte cap disables it.
+    pub(crate) gsfa_below_floor_ttl: Duration,
+    pub(crate) gsfa_below_floor_max_bytes: u64,
     pub(crate) schema_check_interval: Duration,
     pub(crate) memory_blocks_metadata: bool,
     pub(crate) memory_retain_slots: Option<u64>,
@@ -126,6 +132,7 @@ impl DiskCacheConfig {
             memory_retain_slots: self.memory_retain_slots,
             memory_max_bytes: self.memory_max_bytes,
             compact_transactions_parts: self.compact_transactions_parts,
+            key_tables: self.key_tables,
         }
     }
 }
@@ -153,7 +160,7 @@ fn byte_budget_eviction_floor(
     max_bytes: u64,
     partition_slots: u64,
 ) -> u64 {
-    let target = max_bytes.saturating_mul(BYTE_BUDGET_LOW_WATER_PERCENT) / 100;
+    let target = byte_budget_low_water(max_bytes);
     let covered = head.saturating_sub(old_floor).saturating_add(1).max(1);
     let bytes_per_slot = (bytes / covered).max(1);
     let keep = (target / bytes_per_slot).max(1);
@@ -171,6 +178,15 @@ fn exceeds_byte_budget(bytes: u64, max_bytes: u64) -> bool {
     max_bytes > 0 && bytes > max_bytes
 }
 
+fn byte_budget_low_water(max_bytes: u64) -> u64 {
+    max_bytes.saturating_mul(BYTE_BUDGET_LOW_WATER_PERCENT) / 100
+}
+
+/// The byte budget binds after a byte eviction, or above the low-water mark.
+fn byte_budget_binds(evicted_for_bytes: bool, bytes: u64, max_bytes: u64) -> bool {
+    max_bytes > 0 && (evicted_for_bytes || bytes > byte_budget_low_water(max_bytes))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlotStatus {
     Covered { tx_count: u32 },
@@ -185,6 +201,15 @@ pub(crate) enum DiskTransactionResult {
     Found(Arc<StoredTransactionRecord>),
     Absent,
     Unavailable,
+}
+
+/// A local getTransaction result and, when the read found no position in one contiguous
+/// covered span, that span `(floor, tip)`.
+#[derive(Debug)]
+pub(crate) struct DiskTransactionLookup {
+    pub(crate) result: DiskTransactionResult,
+    #[cfg_attr(not(feature = "grpc-head-cache"), allow(dead_code))]
+    pub(crate) absent_span: Option<(u64, u64)>,
 }
 
 #[derive(Debug)]
@@ -290,11 +315,14 @@ pub(crate) struct DiskCacheInner {
     block_index: Option<Arc<block_index::BlockIndex>>,
     key_index: Arc<key_index::KeyIndex>,
     min_retained: AtomicU64,
+    /// Backfill stops here while the byte budget binds; 0 when it does not.
+    byte_floor: AtomicU64,
     ready: AtomicBool,
     /// Set once the warm-up window is covered; never cleared.
     warm: AtomicBool,
     #[cfg_attr(not(feature = "grpc-head-cache"), allow(dead_code))]
     gsfa_watermarks: gsfa_watermark::GsfaWatermarks,
+    gsfa_below_floor: gsfa_below_floor::GsfaBelowFloorCache,
 }
 
 impl DiskCache {
@@ -339,9 +367,11 @@ impl DiskCache {
                 coverage: RwLock::new(map),
                 block_index: index.map(Arc::new),
                 min_retained: AtomicU64::new(0),
+                byte_floor: AtomicU64::new(0),
                 ready: AtomicBool::new(true),
                 warm: AtomicBool::new(warmup_slots == 0),
                 gsfa_watermarks: gsfa_watermark::GsfaWatermarks::new(Duration::ZERO, 1),
+                gsfa_below_floor: gsfa_below_floor::GsfaBelowFloorCache::new(Duration::ZERO, 0),
             }),
         }
     }
@@ -400,6 +430,7 @@ impl DiskCache {
             .with_startup_table_check(ClickHouseStartupTableCheck::Exists),
         );
         local.use_table_names(table_names);
+        local.startup_key_tables = cfg.key_tables;
         // Serving reads are bounded server-side (see `releasing_on_abandon`); holding their
         // few permits until an abandoned read is verified gone starved live requests.
         local.read_endpoint = local
@@ -436,9 +467,14 @@ impl DiskCache {
             cfg.gsfa_empty_watermark_ttl,
             cfg.gsfa_empty_watermark_max_entries,
         );
+        let gsfa_below_floor = gsfa_below_floor::GsfaBelowFloorCache::new(
+            cfg.gsfa_below_floor_ttl,
+            cfg.gsfa_below_floor_max_bytes,
+        );
         let warm = cfg.warmup_slots == 0;
         let inner = Arc::new(DiskCacheInner {
             gsfa_watermarks,
+            gsfa_below_floor,
             key_index,
             cfg,
             admin,
@@ -452,6 +488,7 @@ impl DiskCache {
             coverage: RwLock::new(CoverageMap::new()),
             block_index,
             min_retained: AtomicU64::new(0),
+            byte_floor: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             warm: AtomicBool::new(warm),
         });
@@ -478,6 +515,11 @@ impl DiskCache {
     /// `GSFA_RACE_PRIMARY`: race the local getSignaturesForAddress page against the primary.
     pub(crate) fn gsfa_race_primary(&self) -> bool {
         self.inner.cfg.gsfa_race_primary
+    }
+
+    /// False with `DISK_CACHE_TABLES=blocks`: signature and address reads go to the primary.
+    pub(crate) fn serves_key_reads(&self) -> bool {
+        self.inner.cfg.key_tables
     }
 
     pub(crate) fn required(&self) -> bool {
@@ -539,6 +581,11 @@ impl DiskCache {
         &self.inner.gsfa_watermarks
     }
 
+    /// Primary pages below the coverage floor for the serial getSignaturesForAddress path.
+    pub(crate) fn gsfa_below_floor(&self) -> &gsfa_below_floor::GsfaBelowFloorCache {
+        &self.inner.gsfa_below_floor
+    }
+
     pub(crate) fn tip_span(&self) -> Option<(u64, u64)> {
         if !self.ready() {
             return None;
@@ -563,6 +610,22 @@ impl DiskCache {
 
     pub(crate) fn min_retained_slot(&self) -> u64 {
         self.inner.min_retained.load(Ordering::Relaxed)
+    }
+
+    /// The lowest slot that eviction keeps below `head`: the Memory `blocks_metadata`
+    /// window when it is set, else the retention window.
+    pub(crate) fn window_floor(&self, head: u64) -> u64 {
+        let cfg = &self.inner.cfg;
+        let slots = cfg
+            .memory_retain_slots
+            .filter(|_| cfg.memory_blocks_metadata)
+            .map_or(cfg.retain_slots, |memory| memory.min(cfg.retain_slots));
+        head.saturating_sub(slots.saturating_sub(1))
+    }
+
+    /// The lowest slot to backfill: the window floor, raised to the byte floor.
+    pub(crate) fn backfill_floor(&self, window_floor: u64) -> u64 {
+        window_floor.max(self.inner.byte_floor.load(Ordering::Relaxed))
     }
 
     pub(crate) fn holes_in(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
@@ -607,6 +670,8 @@ impl DiskCache {
         let floor = map.covered_span().map_or(0, |(floor, _)| floor);
         *self.inner.coverage.write().expect("coverage lock") = map;
         self.inner.min_retained.store(floor, Ordering::Relaxed);
+        // The next eviction check measures the byte budget again.
+        self.inner.byte_floor.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1147,18 +1212,12 @@ impl DiskCache {
             return Ok(false);
         };
         let old_floor = self.min_retained_slot();
-        let effective_retain_slots = self
-            .inner
-            .cfg
-            .memory_retain_slots
-            .filter(|_| self.inner.cfg.memory_blocks_metadata)
-            .map_or(self.inner.cfg.retain_slots, |memory| {
-                memory.min(self.inner.cfg.retain_slots)
-            });
-        let mut new_floor = head.saturating_sub(effective_retain_slots.saturating_sub(1));
+        let window_floor = self.window_floor(head);
+        let mut new_floor = window_floor;
         let mut byte_budget_bound = false;
+        let mut bytes = 0;
         if self.inner.cfg.max_bytes > 0 {
-            let bytes = self.cache_bytes().await?;
+            bytes = self.cache_bytes().await?;
             crate::metrics::disk_cache_size_bytes(bytes);
             if exceeds_byte_budget(bytes, self.inner.cfg.max_bytes) {
                 byte_budget_bound = true;
@@ -1179,13 +1238,13 @@ impl DiskCache {
             .await?;
 
         if byte_budget_bound {
-            let bytes = self.cache_bytes().await?;
+            bytes = self.cache_bytes().await?;
             crate::metrics::disk_cache_size_bytes(bytes);
             if exceeds_byte_budget(bytes, self.inner.cfg.max_bytes) {
                 let purge_floor = partition_floor_after(head, self.inner.cfg.partition_slots);
                 evicted |= self.evict_below(purge_floor, "bytes").await?;
 
-                let bytes = self.cache_bytes().await?;
+                bytes = self.cache_bytes().await?;
                 crate::metrics::disk_cache_size_bytes(bytes);
                 if exceeds_byte_budget(bytes, self.inner.cfg.max_bytes) {
                     self.set_ready(false);
@@ -1196,8 +1255,26 @@ impl DiskCache {
                 }
             }
         }
+        if byte_budget_binds(byte_budget_bound, bytes, self.inner.cfg.max_bytes) {
+            self.hold_byte_floor(window_floor, bytes);
+        }
 
         Ok(evicted)
+    }
+
+    /// Stops the backfill at the retained floor, because older slots exceed the byte budget.
+    fn hold_byte_floor(&self, window_floor: u64, bytes: u64) {
+        let floor = self.min_retained_slot();
+        let previous = self.inner.byte_floor.fetch_max(floor, Ordering::Relaxed);
+        if floor > window_floor && previous <= window_floor {
+            warn!(
+                byte_floor = floor,
+                window_floor,
+                bytes,
+                max_bytes = self.inner.cfg.max_bytes,
+                "disk cache: byte budget binds above the slot window; backfill stops at the byte floor"
+            );
+        }
     }
 
     async fn evict_below(
@@ -1519,6 +1596,14 @@ mod tests {
         );
         assert!(!exceeds_byte_budget(1_000, 1_000));
         assert!(exceeds_byte_budget(1_001, 1_000));
+    }
+
+    #[test]
+    fn byte_budget_binds_after_a_byte_eviction_or_above_low_water() {
+        assert!(!byte_budget_binds(false, 900, 1_000));
+        assert!(byte_budget_binds(false, 901, 1_000));
+        assert!(byte_budget_binds(true, 0, 1_000));
+        assert!(!byte_budget_binds(false, u64::MAX, 0));
     }
 
     #[test]

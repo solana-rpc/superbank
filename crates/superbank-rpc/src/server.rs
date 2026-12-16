@@ -565,6 +565,12 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
     ) {
         warn!("SIGNATURE_STATUS_HISTORY_CACHE_ENTRIES > 0 but {reason}");
     }
+    if let Some(reason) = inert_status_history_cache(
+        args.get_transaction_history_cache_entries,
+        status_history_tiers,
+    ) {
+        warn!("GET_TRANSACTION_HISTORY_CACHE_ENTRIES > 0 but {reason}");
+    }
 
     metrics::watch_hydration_permits(hydration.clone());
     let state = Arc::new(AppState {
@@ -608,6 +614,11 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
             args.signature_status_history_cache_entries,
             args.signature_status_history_cache_max_bytes,
             Duration::from_secs(args.signature_status_history_cache_ttl_secs),
+        ),
+        transaction_history_cache: StatusHistoryCache::for_transactions(
+            args.get_transaction_history_cache_entries,
+            args.get_transaction_history_cache_max_bytes,
+            Duration::from_secs(args.get_transaction_history_cache_ttl_secs),
         ),
         #[cfg(feature = "grpc-head-cache")]
         head_cache,
@@ -1000,9 +1011,8 @@ async fn start_disk_cache(
         warn!(
             disk_cache_max_bytes = args.disk_cache_max_bytes,
             "DISK_CACHE_COMPACT_TRANSACTIONS_PARTS=true: Compact transactions parts are about 13.5% \
-             larger on disk, so a DISK_CACHE_MAX_BYTES sized for Wide parts evicts retained slots \
-             and makes the forwarder refill them repeatedly; raise the cap with this flag \
-             by the same proportion"
+             larger on disk, so a DISK_CACHE_MAX_BYTES sized for Wide parts keeps fewer slots \
+             than DISK_CACHE_RETAIN_SLOTS; raise the cap with this flag by the same proportion"
         );
     }
     if args.disk_cache_get_tx_unknown_timeout_ms > args.disk_cache_get_tx_timeout_ms {
@@ -1039,6 +1049,7 @@ async fn start_disk_cache(
         eviction_safe_hits: args.disk_cache_eviction_safe_hits,
         status_span_query: args.disk_cache_status_span_query,
         compact_transactions_parts: args.disk_cache_compact_transactions_parts,
+        key_tables: args.disk_cache_tables == crate::config::DiskCacheTables::All,
         gsfa_race_primary: args.gsfa_race_primary,
         get_tx_unknown_timeout: Duration::from_millis(args.disk_cache_get_tx_unknown_timeout_ms),
         address_query_timeout: Duration::from_millis(args.disk_cache_address_query_timeout_ms),
@@ -1046,6 +1057,8 @@ async fn start_disk_cache(
             args.disk_cache_gsfa_empty_watermark_ttl_secs,
         ),
         gsfa_empty_watermark_max_entries: args.disk_cache_gsfa_empty_watermark_max_entries as usize,
+        gsfa_below_floor_ttl: Duration::from_secs(args.disk_cache_gsfa_below_floor_ttl_secs),
+        gsfa_below_floor_max_bytes: args.disk_cache_gsfa_below_floor_max_bytes,
         schema_check_interval: Duration::from_secs(args.disk_cache_schema_check_interval_secs),
         memory_blocks_metadata,
         memory_retain_slots: args.disk_cache_memory_retain_slots,
@@ -1076,6 +1089,7 @@ async fn start_disk_cache(
         eviction_safe_hits = disk_cfg.eviction_safe_hits,
         status_span_query = disk_cfg.status_span_query,
         compact_transactions_parts = disk_cfg.compact_transactions_parts,
+        key_tables = disk_cfg.key_tables,
         gsfa_race_primary = disk_cfg.gsfa_race_primary,
         warmup_slots = disk_cfg.warmup_slots,
         "disk cache: starting"

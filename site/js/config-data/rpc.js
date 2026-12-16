@@ -259,6 +259,30 @@ export default {
           text: 'Records of at most this size, as the primary record cache weighs them, hydrate on the async worker without a hydration permit. Response bytes are unchanged. Zero disables it.',
           relations: [{ type: 'see', to: 'HYDRATION_CPU_CONCURRENCY' }],
         }),
+        opt('GET_TRANSACTION_HISTORY_CACHE_ENTRIES', {
+          type: 'u64',
+          default: '0',
+          text: 'Signatures whose null primary answer to an unpinned `getTransaction` is remembered, so a repeat request can skip the primary. Zero disables it. It uses the same proof as the signature-status history cache, so it takes effect only with both caches running and `HEAD_CACHE_RETAIN_SLOTS` above the disk cache lag (startup warns below 256).',
+          requires: ['feature:grpc-head-cache', 'feature:disk-cache'],
+          relations: [
+            { type: 'see', to: 'SIGNATURE_STATUS_HISTORY_CACHE_ENTRIES' },
+            { type: 'see', to: 'HEAD_CACHE_RETAIN_SLOTS' },
+          ],
+        }),
+        opt('GET_TRANSACTION_HISTORY_CACHE_MAX_BYTES', {
+          type: 'u64 (bytes)',
+          default: '67108864',
+          text: 'Memory bound for the getTransaction absence cache, budgeted at about 384 bytes per entry.',
+          requires: ['feature:grpc-head-cache', 'feature:disk-cache'],
+          relations: [{ type: 'see', to: 'GET_TRANSACTION_HISTORY_CACHE_ENTRIES' }],
+        }),
+        opt('GET_TRANSACTION_HISTORY_CACHE_TTL_SECS', {
+          type: 'u64 (seconds, 1–300)',
+          default: '300',
+          text: 'How long a null primary `getTransaction` answer may skip the primary.',
+          requires: ['feature:grpc-head-cache', 'feature:disk-cache'],
+          relations: [{ type: 'see', to: 'GET_TRANSACTION_HISTORY_CACHE_ENTRIES' }],
+        }),
         envOnly('SIGNATURE_SLOT_CACHE_SIZE', CACHE, {
           type: 'usize',
           default: '50000',
@@ -768,7 +792,7 @@ export default {
         opt('DISK_CACHE_MAX_BYTES', {
           type: 'u64 (bytes)',
           default: '0',
-          text: 'MergeTree byte budget; 0 is unlimited. Over budget, the oldest complete slot partitions are dropped until usage is under the low-water mark.',
+          text: 'MergeTree byte budget; 0 is unlimited. Over budget, the oldest complete slot partitions are dropped until usage is under the low-water mark. While the budget binds, the forwarder does not backfill below the oldest retained slot.',
         }),
         opt('DISK_CACHE_PARTITION_SLOTS', {
           type: 'u64',
@@ -781,6 +805,11 @@ export default {
           text: 'Memory budget of the partition routing index, including build buffers.',
         }),
         opt('DISK_CACHE_SCHEMA_CHECK_INTERVAL_SECS', { type: 'u64 (seconds)', default: '300', text: 'How often the source schema fingerprint is rechecked.' }),
+        opt('DISK_CACHE_TABLES', {
+          type: 'all | blocks',
+          default: 'all',
+          text: 'Choose which tables the local cache fills. `blocks` keeps only `transactions` and `blocks_metadata`. Signature and address lookups bypass the disk cache. Changing this setting rebuilds the cache on startup.',
+        }),
         opt('DISK_CACHE_COMPACT_TRANSACTIONS_PARTS', {
           type: 'bool',
           default: 'false',
@@ -860,6 +889,18 @@ export default {
           text: 'Addresses kept in that watermark cache, about 128 bytes each.',
           relations: [{ type: 'see', to: 'DISK_CACHE_GSFA_EMPTY_WATERMARK_TTL_SECS' }],
         }),
+        opt('DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS', {
+          type: 'u64 (seconds, 0–86400)',
+          default: '600',
+          text: "How long the serial `getSignaturesForAddress` path keeps the primary's page below the local coverage floor. An entry also ends when the floor moves. The TTL bounds how long a primary backfill below the floor stays unseen. Zero disables the cache.",
+          relations: [{ type: 'see', to: 'GSFA_RACE_PRIMARY' }],
+        }),
+        opt('DISK_CACHE_GSFA_BELOW_FLOOR_MAX_BYTES', {
+          type: 'u64 (bytes)',
+          default: '67108864',
+          text: 'Byte cap of that below-floor page cache, about 200 bytes per row plus the transaction error when present. Zero disables the cache.',
+          relations: [{ type: 'see', to: 'DISK_CACHE_GSFA_BELOW_FLOOR_TTL_SECS' }],
+        }),
       ],
     },
     {
@@ -879,7 +920,7 @@ export default {
         opt('DISK_CACHE_MEMORY_RETAIN_SLOTS', {
           type: 'u64',
           required: 'when `DISK_CACHE_MEMORY_TABLES` is set',
-          text: 'Row cap of the Memory table, in slots.',
+          text: 'Row cap of the Memory table, in slots. Eviction and the backfill then keep this many slots in every cache table.',
           relations: [{ type: 'capped-by', to: 'DISK_CACHE_RETAIN_SLOTS' }],
         }),
         opt('DISK_CACHE_MEMORY_MAX_BYTES', {

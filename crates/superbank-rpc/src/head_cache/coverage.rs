@@ -32,6 +32,7 @@ pub(crate) enum SlotStatus {
 #[derive(Default)]
 struct Node {
     link: Option<Link>,
+    block_height: Option<u64>,
     commitment: Option<CommitmentLevel>,
     invalid: bool,
 }
@@ -42,12 +43,22 @@ struct Tip {
     advanced: Instant,
 }
 
+#[derive(Default, Clone, Copy)]
+struct Fallback {
+    slot: u64,
+    height: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct HeadCoverage {
     connected: bool,
     nodes: BTreeMap<u64, Node>,
     tips: [Option<Tip>; 3],
     highest: u64,
+    // The producer target belongs to one subscription. Responses served during reconnects
+    // remain lower bounds across subscriptions, including while the stream is disconnected.
+    replay_target: Option<u64>,
+    fallback: [Fallback; 3],
 }
 
 fn rank(commitment: CommitmentLevel) -> usize {
@@ -62,11 +73,56 @@ impl HeadCoverage {
     pub(crate) fn connect(&mut self) {
         *self = Self {
             connected: true,
+            fallback: self.fallback,
             ..Self::default()
         };
     }
     pub(crate) fn disconnect(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            fallback: self.fallback,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn begin_replay(&mut self, target: u64) {
+        self.replay_target = Some(target);
+    }
+
+    pub(super) fn note_fallback(
+        &mut self,
+        commitment: CommitmentLevel,
+        slot: u64,
+        height: Option<u64>,
+    ) {
+        // A served slot also bounds every lower commitment: processed >= confirmed >= finalized.
+        for floor in &mut self.fallback[..=rank(commitment)] {
+            floor.slot = floor.slot.max(slot);
+            floor.height = floor.height.max(height);
+        }
+    }
+
+    /// The newest selected block at `commitment` that meets the replay target and the served
+    /// floors. A status alone cannot supply a tip.
+    pub(super) fn current_block(&self, commitment: CommitmentLevel) -> Option<(Link, Option<u64>)> {
+        let tip = self.tips[rank(commitment)]?.slot;
+        let floor = self.fallback[rank(commitment)];
+        let lowest = self.replay_target.unwrap_or(0).max(floor.slot);
+        if !self.connected || tip < lowest {
+            return None;
+        }
+        self.nodes
+            .range(lowest..=tip)
+            .rev()
+            .find_map(|(&slot, node)| {
+                let link = self.link(slot, commitment)?;
+                (node.block_height >= floor.height && !self.parent_conflicts(link))
+                    .then_some((link, node.block_height))
+            })
+    }
+
+    pub(crate) fn needs_fallback(&self, commitment: CommitmentLevel) -> bool {
+        (self.replay_target.is_some() || self.fallback[rank(commitment)].slot != 0)
+            && self.current_block(commitment).is_none()
     }
 
     #[cfg(test)]
@@ -83,7 +139,7 @@ impl HeadCoverage {
     }
 
     /// Replace the projected bank only after bank-aware reconstruction/selection.
-    pub(super) fn select_bank(&mut self, link: Link) {
+    pub(super) fn select_bank(&mut self, link: Link, block_height: Option<u64>) {
         if self
             .nodes
             .get(&link.slot)
@@ -96,6 +152,7 @@ impl HeadCoverage {
             link.slot,
             Node {
                 link: Some(link),
+                block_height,
                 ..Default::default()
             },
         );
@@ -201,6 +258,11 @@ impl HeadCoverage {
         self.tips[rank(CommitmentLevel::Finalized)].map(|tip| tip.slot)
     }
 
+    /// Whether this subscription selected a block at `slot` or invalidated one there.
+    pub(super) fn has_node(&self, slot: u64) -> bool {
+        self.nodes.contains_key(&slot)
+    }
+
     /// Adds `link` as finalized when this subscription has no node at its slot.
     pub(super) fn restore(&mut self, link: Link) -> bool {
         match self.nodes.entry(link.slot) {
@@ -208,6 +270,7 @@ impl HeadCoverage {
             std::collections::btree_map::Entry::Vacant(vacant) => {
                 vacant.insert(Node {
                     link: Some(link),
+                    block_height: None,
                     commitment: Some(CommitmentLevel::Finalized),
                     invalid: false,
                 });
@@ -216,9 +279,11 @@ impl HeadCoverage {
         }
     }
 
-    /// Usable coverage: a trusted finalized tip, as `getBlocks` requires one.
+    /// Time recovery once the finalized chain is trusted and all served floors are met.
     pub(super) fn usable(&self, now: Instant) -> bool {
-        self.trusted_chain(CommitmentLevel::Finalized, now).is_ok()
+        !self.needs_fallback(CommitmentLevel::Processed)
+            && !self.needs_fallback(CommitmentLevel::Confirmed)
+            && self.trusted_chain(CommitmentLevel::Finalized, now).is_ok()
     }
 
     fn link(&self, slot: u64, commitment: CommitmentLevel) -> Option<Link> {
@@ -269,7 +334,7 @@ impl HeadCoverage {
         commitment: CommitmentLevel,
         now: Instant,
     ) -> Result<(u64, Vec<Link>), &'static str> {
-        if !self.connected {
+        if !self.connected || self.needs_fallback(commitment) {
             return Err("untrusted_tip");
         }
         let Some(tip) = self.tips[rank(commitment)] else {
@@ -404,6 +469,78 @@ mod tests {
         state.observe(slot, CommitmentLevel::Finalized, now);
         state.publish(slot, CommitmentLevel::Finalized);
     }
+    #[test]
+    fn tip_requires_a_published_block_and_respects_every_higher_commitment_floor() {
+        use CommitmentLevel::{Confirmed, Finalized, Processed};
+        let now = Instant::now();
+        let tip = |proof: &HeadCoverage, commitment| {
+            proof.current_block(commitment).map(|(link, _)| link.slot)
+        };
+        let mut proof = HeadCoverage::default();
+        proof.connect();
+        proof.begin_replay(20);
+        proof.note_fallback(Processed, 21, None);
+        proof.observe(20, Processed, now);
+        assert_eq!(tip(&proof, Processed), None);
+        add(&mut proof, 20, 19, now);
+        assert_eq!(tip(&proof, Processed), None);
+        assert_eq!(tip(&proof, Confirmed), Some(20));
+        proof.note_fallback(Finalized, 22, Some(19));
+        proof.note_fallback(Finalized, 18, Some(15));
+        for commitment in [Processed, Confirmed, Finalized] {
+            assert_eq!(tip(&proof, commitment), None, "{commitment:?}");
+        }
+        proof.observe(22, Finalized, now);
+        assert_eq!(tip(&proof, Finalized), None);
+        for height in [None, Some(18), Some(19)] {
+            proof.select_bank(link(22, 20), height);
+            proof.publish(22, Finalized);
+            let expected = (height == Some(19)).then_some(22);
+            for commitment in [Processed, Confirmed, Finalized] {
+                assert_eq!(
+                    tip(&proof, commitment),
+                    expected,
+                    "{commitment:?} {height:?}"
+                );
+            }
+            assert_eq!(proof.usable(now), height == Some(19));
+        }
+        proof.disconnect();
+        proof.note_fallback(Confirmed, 24, None);
+        proof.connect();
+        proof.select_bank(link(23, 22), Some(20));
+        proof.observe(23, Finalized, now);
+        proof.publish(23, Finalized);
+        assert_eq!(tip(&proof, Processed), None);
+        assert_eq!(tip(&proof, Confirmed), None);
+        assert_eq!(tip(&proof, Finalized), Some(23));
+    }
+
+    #[test]
+    fn tip_steps_down_to_the_newest_valid_block_above_the_floors() {
+        use CommitmentLevel::{Finalized, Processed};
+        let now = Instant::now();
+        let tip = |proof: &HeadCoverage, commitment| {
+            proof.current_block(commitment).map(|(link, _)| link.slot)
+        };
+        let mut proof = HeadCoverage::default();
+        proof.connect();
+        proof.note_fallback(Finalized, 10, None);
+        for slot in 10..=12 {
+            add(&mut proof, slot, slot - 1, now);
+        }
+        // The status of a block that has not sealed yet.
+        proof.observe(13, Processed, now);
+        assert_eq!(tip(&proof, Processed), Some(12));
+        // A discarded fork at the finalized tip.
+        proof.invalidate(12);
+        assert_eq!(tip(&proof, Processed), Some(11));
+        assert_eq!(tip(&proof, Finalized), Some(11));
+        proof.note_fallback(Finalized, 12, None);
+        assert_eq!(tip(&proof, Processed), None);
+        assert!(proof.needs_fallback(Processed));
+    }
+
     #[test]
     fn resume_helpers_find_the_chain_detect_a_bypass_and_restore_below_an_anchor() {
         let now = Instant::now();
@@ -786,7 +923,7 @@ mod tests {
         state.publish(12, CommitmentLevel::Finalized);
         state.publish(13, CommitmentLevel::Finalized);
         state.invalidate_branch(11);
-        state.select_bank(winner);
+        state.select_bank(winner, None);
         state.publish(11, CommitmentLevel::Finalized);
         let (_, proof) = state
             .snapshot(10, None, CommitmentLevel::Finalized, now)

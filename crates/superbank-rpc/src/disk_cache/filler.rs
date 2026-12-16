@@ -148,7 +148,7 @@ pub(crate) struct FillAttempts {
 }
 
 impl FillAttempts {
-    fn new(max_attempts: u32, retry_after: Duration) -> Self {
+    pub(super) fn new(max_attempts: u32, retry_after: Duration) -> Self {
         Self {
             max_attempts,
             retry_after,
@@ -281,19 +281,7 @@ pub(crate) async fn run(
             continue;
         };
         last_source_tip = Some(window.source_tip);
-        attempts.retain_from(window.floor);
-        attempts.release_due(Instant::now());
-        crate::metrics::disk_cache_given_up_slots(attempts.given_up_count());
-
-        let holes = cache.holes_in(window.floor, window.tip);
-        let remaining = holes.iter().map(|(start, end)| end - start + 1).sum();
-        crate::metrics::disk_cache_backfill_remaining(remaining);
-        let ranges = plan_ranges(
-            &holes,
-            &attempts,
-            cfg.slots_per_query,
-            round_slot_limit(cfg.slots_per_query, cfg.max_concurrency),
-        );
+        let ranges = plan_round(&cache, window.floor, window.tip, &mut attempts, &cfg);
         if ranges.is_empty() {
             check_warmup(&cache, window.tip, &attempts);
             if let Err(err) = cache.maybe_evict().await {
@@ -391,6 +379,31 @@ pub(crate) async fn run(
     crate::metrics::disk_cache_given_up_slots(0);
     cache.set_ready(false);
     info!("disk cache: ClickHouse forwarder stopped");
+}
+
+/// Plans one round of holes between the backfill floor and the tip.
+pub(super) fn plan_round(
+    cache: &DiskCache,
+    window_floor: u64,
+    tip: u64,
+    attempts: &mut FillAttempts,
+    cfg: &FillerConfig,
+) -> Vec<SlotRange> {
+    // Slots below the cache window or the byte floor would only be evicted again.
+    let floor = cache.backfill_floor(window_floor.max(cache.window_floor(tip)));
+    attempts.retain_from(floor);
+    attempts.release_due(Instant::now());
+    crate::metrics::disk_cache_given_up_slots(attempts.given_up_count());
+
+    let holes = cache.holes_in(floor, tip);
+    let remaining = holes.iter().map(|(start, end)| end - start + 1).sum();
+    crate::metrics::disk_cache_backfill_remaining(remaining);
+    plan_ranges(
+        &holes,
+        attempts,
+        cfg.slots_per_query,
+        round_slot_limit(cfg.slots_per_query, cfg.max_concurrency),
+    )
 }
 
 /// Sets the warm-up latch once every slot of the window that ends at `tip` is covered or given up.
@@ -833,6 +846,8 @@ async fn sleep_or_shutdown(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::*;
 
     const RETRY: Duration = Duration::from_secs(600);
@@ -1022,6 +1037,66 @@ mod tests {
             plan_ranges(&[(10, 14)], &attempts, 8, 64),
             vec![SlotRange { start: 10, end: 14 }]
         );
+    }
+
+    /// A cache that holds slots 150..=200, with a 1,000-slot window and an optional Memory window.
+    fn windowed_cache(memory_retain_slots: Option<u64>) -> DiskCache {
+        let local = crate::tests::test_state().clickhouse.clone();
+        let mut cache = DiskCache::for_range_tests(local, None, &[(150, 200)]);
+        let cfg = &mut Arc::get_mut(&mut cache.inner).expect("unshared cache").cfg;
+        cfg.retain_slots = 1_000;
+        cfg.memory_blocks_metadata = memory_retain_slots.is_some();
+        cfg.memory_retain_slots = memory_retain_slots;
+        cache
+    }
+
+    #[tokio::test]
+    async fn round_plans_no_slot_below_the_memory_window() {
+        let cache = windowed_cache(Some(60));
+        let cfg = FillerConfig::default();
+        let mut attempts = no_attempts();
+        // The Memory window keeps 141..=200, so eviction would drop any slot below 141.
+        assert_eq!(cache.window_floor(200), 141);
+        assert_eq!(
+            plan_round(&cache, 100, 200, &mut attempts, &cfg),
+            vec![
+                SlotRange {
+                    start: 142,
+                    end: 149
+                },
+                SlotRange {
+                    start: 141,
+                    end: 141
+                }
+            ]
+        );
+        assert_eq!(windowed_cache(None).window_floor(200), 0);
+    }
+
+    #[tokio::test]
+    async fn round_plans_no_slot_below_the_byte_floor() {
+        let cache = windowed_cache(None);
+        let cfg = FillerConfig::default();
+        let mut attempts = no_attempts();
+        assert_eq!(
+            plan_round(&cache, 100, 200, &mut attempts, &cfg).first(),
+            Some(&SlotRange {
+                start: 142,
+                end: 149
+            })
+        );
+
+        cache.inner.byte_floor.store(150, Ordering::Relaxed);
+        assert!(plan_round(&cache, 100, 200, &mut attempts, &cfg).is_empty());
+        assert_eq!(
+            plan_round(&cache, 100, 205, &mut attempts, &cfg),
+            vec![SlotRange {
+                start: 201,
+                end: 205
+            }]
+        );
+        // A window floor above the byte floor still applies.
+        assert_eq!(cache.backfill_floor(160), 160);
     }
 
     #[test]
