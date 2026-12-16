@@ -158,7 +158,7 @@ fn byte_budget_eviction_floor(
     max_bytes: u64,
     partition_slots: u64,
 ) -> u64 {
-    let target = max_bytes.saturating_mul(BYTE_BUDGET_LOW_WATER_PERCENT) / 100;
+    let target = byte_budget_low_water(max_bytes);
     let covered = head.saturating_sub(old_floor).saturating_add(1).max(1);
     let bytes_per_slot = (bytes / covered).max(1);
     let keep = (target / bytes_per_slot).max(1);
@@ -174,6 +174,15 @@ fn partition_floor_after(slot: u64, partition_slots: u64) -> u64 {
 
 fn exceeds_byte_budget(bytes: u64, max_bytes: u64) -> bool {
     max_bytes > 0 && bytes > max_bytes
+}
+
+fn byte_budget_low_water(max_bytes: u64) -> u64 {
+    max_bytes.saturating_mul(BYTE_BUDGET_LOW_WATER_PERCENT) / 100
+}
+
+/// The byte budget binds after a byte eviction, or above the low-water mark.
+fn byte_budget_binds(evicted_for_bytes: bool, bytes: u64, max_bytes: u64) -> bool {
+    max_bytes > 0 && (evicted_for_bytes || bytes > byte_budget_low_water(max_bytes))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +313,8 @@ pub(crate) struct DiskCacheInner {
     block_index: Option<Arc<block_index::BlockIndex>>,
     key_index: Arc<key_index::KeyIndex>,
     min_retained: AtomicU64,
+    /// Backfill stops here while the byte budget binds; 0 when it does not.
+    byte_floor: AtomicU64,
     ready: AtomicBool,
     #[cfg_attr(not(feature = "grpc-head-cache"), allow(dead_code))]
     gsfa_watermarks: gsfa_watermark::GsfaWatermarks,
@@ -341,6 +352,7 @@ impl DiskCache {
                 coverage: RwLock::new(map),
                 block_index: index.map(Arc::new),
                 min_retained: AtomicU64::new(0),
+                byte_floor: AtomicU64::new(0),
                 ready: AtomicBool::new(true),
                 gsfa_watermarks: gsfa_watermark::GsfaWatermarks::new(Duration::ZERO, 1),
                 gsfa_below_floor: gsfa_below_floor::GsfaBelowFloorCache::new(Duration::ZERO, 0),
@@ -459,6 +471,7 @@ impl DiskCache {
             coverage: RwLock::new(CoverageMap::new()),
             block_index,
             min_retained: AtomicU64::new(0),
+            byte_floor: AtomicU64::new(0),
             ready: AtomicBool::new(false),
         });
         let cache = Self { inner };
@@ -560,6 +573,22 @@ impl DiskCache {
         self.inner.min_retained.load(Ordering::Relaxed)
     }
 
+    /// The lowest slot that eviction keeps below `head`: the Memory `blocks_metadata`
+    /// window when it is set, else the retention window.
+    pub(crate) fn window_floor(&self, head: u64) -> u64 {
+        let cfg = &self.inner.cfg;
+        let slots = cfg
+            .memory_retain_slots
+            .filter(|_| cfg.memory_blocks_metadata)
+            .map_or(cfg.retain_slots, |memory| memory.min(cfg.retain_slots));
+        head.saturating_sub(slots.saturating_sub(1))
+    }
+
+    /// The lowest slot to backfill: the window floor, raised to the byte floor.
+    pub(crate) fn backfill_floor(&self, window_floor: u64) -> u64 {
+        window_floor.max(self.inner.byte_floor.load(Ordering::Relaxed))
+    }
+
     pub(crate) fn holes_in(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
         self.inner
             .coverage
@@ -602,6 +631,8 @@ impl DiskCache {
         let floor = map.covered_span().map_or(0, |(floor, _)| floor);
         *self.inner.coverage.write().expect("coverage lock") = map;
         self.inner.min_retained.store(floor, Ordering::Relaxed);
+        // The next eviction check measures the byte budget again.
+        self.inner.byte_floor.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1142,18 +1173,12 @@ impl DiskCache {
             return Ok(false);
         };
         let old_floor = self.min_retained_slot();
-        let effective_retain_slots = self
-            .inner
-            .cfg
-            .memory_retain_slots
-            .filter(|_| self.inner.cfg.memory_blocks_metadata)
-            .map_or(self.inner.cfg.retain_slots, |memory| {
-                memory.min(self.inner.cfg.retain_slots)
-            });
-        let mut new_floor = head.saturating_sub(effective_retain_slots.saturating_sub(1));
+        let window_floor = self.window_floor(head);
+        let mut new_floor = window_floor;
         let mut byte_budget_bound = false;
+        let mut bytes = 0;
         if self.inner.cfg.max_bytes > 0 {
-            let bytes = self.cache_bytes().await?;
+            bytes = self.cache_bytes().await?;
             crate::metrics::disk_cache_size_bytes(bytes);
             if exceeds_byte_budget(bytes, self.inner.cfg.max_bytes) {
                 byte_budget_bound = true;
@@ -1174,13 +1199,13 @@ impl DiskCache {
             .await?;
 
         if byte_budget_bound {
-            let bytes = self.cache_bytes().await?;
+            bytes = self.cache_bytes().await?;
             crate::metrics::disk_cache_size_bytes(bytes);
             if exceeds_byte_budget(bytes, self.inner.cfg.max_bytes) {
                 let purge_floor = partition_floor_after(head, self.inner.cfg.partition_slots);
                 evicted |= self.evict_below(purge_floor, "bytes").await?;
 
-                let bytes = self.cache_bytes().await?;
+                bytes = self.cache_bytes().await?;
                 crate::metrics::disk_cache_size_bytes(bytes);
                 if exceeds_byte_budget(bytes, self.inner.cfg.max_bytes) {
                     self.set_ready(false);
@@ -1191,8 +1216,26 @@ impl DiskCache {
                 }
             }
         }
+        if byte_budget_binds(byte_budget_bound, bytes, self.inner.cfg.max_bytes) {
+            self.hold_byte_floor(window_floor, bytes);
+        }
 
         Ok(evicted)
+    }
+
+    /// Stops the backfill at the retained floor, because older slots exceed the byte budget.
+    fn hold_byte_floor(&self, window_floor: u64, bytes: u64) {
+        let floor = self.min_retained_slot();
+        let previous = self.inner.byte_floor.fetch_max(floor, Ordering::Relaxed);
+        if floor > window_floor && previous <= window_floor {
+            warn!(
+                byte_floor = floor,
+                window_floor,
+                bytes,
+                max_bytes = self.inner.cfg.max_bytes,
+                "disk cache: byte budget binds above the slot window; backfill stops at the byte floor"
+            );
+        }
     }
 
     async fn evict_below(
@@ -1514,6 +1557,14 @@ mod tests {
         );
         assert!(!exceeds_byte_budget(1_000, 1_000));
         assert!(exceeds_byte_budget(1_001, 1_000));
+    }
+
+    #[test]
+    fn byte_budget_binds_after_a_byte_eviction_or_above_low_water() {
+        assert!(!byte_budget_binds(false, 900, 1_000));
+        assert!(byte_budget_binds(false, 901, 1_000));
+        assert!(byte_budget_binds(true, 0, 1_000));
+        assert!(!byte_budget_binds(false, u64::MAX, 0));
     }
 
     #[test]

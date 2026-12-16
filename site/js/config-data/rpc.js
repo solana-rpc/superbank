@@ -792,7 +792,7 @@ export default {
         opt('DISK_CACHE_MAX_BYTES', {
           type: 'u64 (bytes)',
           default: '0',
-          text: 'MergeTree byte budget; 0 is unlimited. Over budget, the oldest complete slot partitions are dropped until usage is under the low-water mark.',
+          text: 'MergeTree byte budget; 0 is unlimited. Over budget, the oldest complete slot partitions are dropped until usage is under the low-water mark. While the budget binds, the forwarder does not backfill below the oldest retained slot.',
         }),
         opt('DISK_CACHE_PARTITION_SLOTS', {
           type: 'u64',
@@ -920,7 +920,7 @@ export default {
         opt('DISK_CACHE_MEMORY_RETAIN_SLOTS', {
           type: 'u64',
           required: 'when `DISK_CACHE_MEMORY_TABLES` is set',
-          text: 'Row cap of the Memory table, in slots.',
+          text: 'Row cap of the Memory table, in slots. Eviction and the backfill then keep this many slots in every cache table.',
           relations: [{ type: 'capped-by', to: 'DISK_CACHE_RETAIN_SLOTS' }],
         }),
         opt('DISK_CACHE_MEMORY_MAX_BYTES', {

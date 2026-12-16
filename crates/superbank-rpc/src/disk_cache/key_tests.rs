@@ -1465,6 +1465,10 @@ mod block_tables;
 
 mod part_layout;
 
+mod byte_budget;
+
+mod memory_window;
+
 mod status_span;
 
 #[cfg(feature = "grpc-head-cache")]
