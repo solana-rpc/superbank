@@ -239,3 +239,29 @@ async fn a_permit_wait_ends_with_an_overload_answer_before_the_server_timeout() 
         assert_eq!(state.get_block_queue.pending(), 0);
     }
 }
+
+#[tokio::test]
+async fn a_cached_build_ends_its_permit_wait_at_the_request_deadline() {
+    let limits = GetBlockQueueLimits {
+        min_remaining: Duration::from_millis(9_600),
+        ..GetBlockQueueLimits::default()
+    };
+    let state = state(limits, true);
+    let _permits = exhaust_permits(&state);
+    // Both caches run the build in a task of their own: the response cache for finalized
+    // requests, the recent store for confirmed ones.
+    for commitment in ["finalized", "confirmed"] {
+        let started = Instant::now();
+        let deadline = Some(started + Duration::from_secs(10));
+        let request = with_request_deadline(deadline, get_block(&state, commitment, "base64"));
+        let shed = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("the wait gives up with 9.6 of the 10 seconds left");
+        assert_eq!(shed["error"], overload("deadline"), "{commitment}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "{commitment}"
+        );
+        assert_eq!(state.get_block_queue.pending(), 0);
+    }
+}

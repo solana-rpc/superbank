@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use tokio::sync::oneshot;
 
+use crate::admission::deadline;
 use crate::hydration::errors::TransactionHydrationError;
 use crate::hydration::waiters::LiveWaiters;
 use crate::metrics;
@@ -251,8 +252,11 @@ where
     T: Send + 'static,
 {
     let (_request, request_dropped) = oneshot::channel::<()>();
-    // The task keeps the request's metric labels, as the build records request-scoped metrics.
+    // The task keeps the request's metric labels and deadline: the build records request-scoped
+    // metrics, and the deadline bounds its permit wait.
     let labels = metrics::current_request_metric_labels();
+    let deadline = deadline::current();
+    let build = deadline::with_request_deadline(deadline, build);
     let task = tokio::spawn(metrics::with_request_metric_labels(labels, async move {
         let stop_unless_started = async {
             // Nothing is sent: the channel closes when the request future is dropped.
