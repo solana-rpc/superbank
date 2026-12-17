@@ -22,6 +22,7 @@ use solana_transaction_status::{
 use tracing::warn;
 
 use crate::clickhouse::{StoredAccountsTransactionRecord, StoredTransactionRecord};
+use crate::hydration::cancel::check_cancelled;
 use crate::hydration::errors::TransactionHydrationError;
 use crate::hydration::meta::build_transaction_status_meta;
 
@@ -30,6 +31,7 @@ pub(crate) fn hydrate_transaction_record(
     encoding: UiTransactionEncoding,
     max_supported_transaction_version: Option<u8>,
 ) -> Result<EncodedConfirmedTransactionWithStatusMeta, TransactionHydrationError> {
+    check_cancelled()?;
     let meta = build_transaction_status_meta(record)?;
     let tx_with_meta = match meta {
         Some(meta) => {

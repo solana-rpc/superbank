@@ -16,6 +16,9 @@ pub(crate) enum TransactionHydrationError {
     TransactionErrorParse(String),
     #[error(transparent)]
     Encode(#[from] EncodeError),
+    /// The request was dropped, so nothing reads the result.
+    #[error("hydration cancelled: the request was dropped")]
+    Cancelled,
 }
 
 #[derive(Debug, Error)]

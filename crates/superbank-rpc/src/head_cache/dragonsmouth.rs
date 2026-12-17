@@ -1537,7 +1537,9 @@ mod tests {
         use crate::head_cache::resume::{CONFLICT, DISABLED, GAP, REPLAY_ERROR, RESUMED};
         use crate::head_cache::{HeadBankEvent, HeadBankEventKind};
         use crate::metrics::{head_cache_resume_outcome_count, head_cache_resume_slots_count};
-        use crate::recent_block_responses::{PrebuildShape, RecentBlockKey, RecentBlockResponses};
+        use crate::recent_block_responses::{
+            Caller, PrebuildShape, RecentBlockKey, RecentBlockResponses,
+        };
         use crate::solana_sdk::signature::Signature;
         use solana_transaction_status::{TransactionDetails, UiTransactionEncoding};
         use yellowstone_grpc_proto::prelude::{SlotStatus, subscribe_update::UpdateOneof};
@@ -1621,13 +1623,13 @@ mod tests {
         }
 
         async fn store_block(store: &RecentBlockResponses, slot: u64) {
-            let build = async move {
+            let build = move |_| async move {
                 Ok(axum::body::Bytes::from(
                     serde_json::json!({"stored":slot}).to_string(),
                 ))
             };
             store
-                .get_or_build(store_key(slot, slot as u8), build)
+                .get_or_build(store_key(slot, slot as u8), Caller::Request, build)
                 .await
                 .expect("stored");
         }
