@@ -193,6 +193,27 @@ export default {
           text: 'Hydration permits that `getBlock` builds from the disk cache or source ClickHouse hold together while another request waits. When no other request waits, they borrow idle permits up to the `getBlock` cap. Head-cache builds only use the cap. Zero sets no share of its own.',
           relations: [{ type: 'capped-by', to: 'GET_BLOCK_HYDRATION_MAX_PERMITS' }],
         }),
+        opt('GET_BLOCK_HYDRATION_HISTORICAL_PERMITS_PER_CALLER', {
+          type: 'usize',
+          default: '0',
+          text: 'Hydration permits that the `getBlock` builds of one caller from the disk cache or source ClickHouse hold together, extra chunk permits included. A build of a caller at its cap waits outside the shared queue, so other callers do not wait behind it. Zero disables the cap.',
+          relations: [
+            { type: 'requires', to: 'GET_BLOCK_HYDRATION_CALLER_HEADER' },
+            { type: 'see', to: 'GET_BLOCK_HYDRATION_HISTORICAL_PERMITS' },
+          ],
+        }),
+        opt('GET_BLOCK_HYDRATION_HISTORICAL_WAITERS_PER_CALLER', {
+          type: 'usize',
+          default: '0',
+          text: 'Builds of one caller that may wait at its per-caller cap. The next build gets JSON-RPC error `-32000` in HTTP 200. Zero sets no bound: builds wait until the request timeout.',
+          relations: [{ type: 'requires', to: 'GET_BLOCK_HYDRATION_HISTORICAL_PERMITS_PER_CALLER' }],
+        }),
+        opt('GET_BLOCK_HYDRATION_CALLER_HEADER', {
+          type: 'X-Endpoint | X-Subscription-ID | X-Account-ID',
+          default: 'X-Account-ID',
+          text: 'Request header that names the caller for the per-caller cap. Requests without it share one cap. Startup fails when the cap is on and `METRICS_CAPTURE_HEADERS` does not list the header.',
+          relations: [{ type: 'requires', to: 'METRICS_CAPTURE_HEADERS' }],
+        }),
         opt('GET_BLOCK_RECENT_STORE_MAX_BYTES', {
           type: 'u64 (bytes)',
           default: '0',

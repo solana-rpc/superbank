@@ -47,6 +47,7 @@ use crate::hydration::{
     block_hydration_chunk_count, hydrate_block_payload, hydrate_serialize_block_chunk,
     split_block_payload,
 };
+use crate::hydration_admission::caller_cap::{self, CallerBuild, CallerBusy};
 use crate::hydration_admission::{HydrationAdmission, HydrationClass, HydrationPermit};
 use crate::metrics;
 #[cfg(feature = "grpc-head-cache")]
@@ -143,6 +144,8 @@ impl GetBlockFetchPlan {
 enum BlockResultBuildError {
     UnsupportedTransactionVersion(u8),
     Overloaded(GetBlockOverload),
+    /// The build's caller is at its cap with the most waiting builds allowed.
+    CallerBusy,
     Failed(String),
 }
 
@@ -1293,6 +1296,8 @@ struct BlockHydrationPermits {
     lead: Option<BlockPermit>,
     /// Bounds the wait for the first permit and leaves the getBlock queue when it ends.
     queued: Option<PendingGetBlock>,
+    /// The build's place under its caller's cap; each permit also takes a caller slot.
+    caller: Option<CallerBuild>,
 }
 
 impl BlockHydrationPermits {
@@ -1302,7 +1307,12 @@ impl BlockHydrationPermits {
             parallelism: state.get_block_hydration_parallelism,
             lead: None,
             queued: None,
+            caller: None,
         }
+    }
+
+    fn for_caller(self, caller: Option<CallerBuild>) -> Self {
+        Self { caller, ..self }
     }
 
     /// The build's first permit: the one handed in, or a wait for one.
@@ -1314,9 +1324,12 @@ impl BlockHydrationPermits {
         match &self.source {
             BlockPermitSource::Shared(admission, class) => {
                 let _wait = metrics::HydrationPermitWait::start("getBlock");
-                let permit = get_block_queue::wait_for_permit(queued, admission.acquire(*class))
-                    .await
-                    .map_err(BlockResultBuildError::Overloaded)?;
+                let permit = get_block_queue::wait_for_permit(
+                    queued,
+                    admission.acquire_for(*class, self.caller.as_mut()),
+                )
+                .await
+                .map_err(BlockResultBuildError::Overloaded)?;
                 Ok(BlockPermit::Shared { _permit: permit })
             }
             #[cfg(feature = "grpc-head-cache")]
@@ -1334,7 +1347,7 @@ impl BlockHydrationPermits {
     fn try_extra(&self) -> Option<BlockPermit> {
         match &self.source {
             BlockPermitSource::Shared(admission, class) => admission
-                .try_acquire(*class)
+                .try_acquire_for(*class, self.caller.as_ref())
                 .map(|permit| BlockPermit::Shared { _permit: permit }),
             #[cfg(feature = "grpc-head-cache")]
             BlockPermitSource::Prebuild(semaphore) => semaphore
@@ -1527,8 +1540,21 @@ async fn respond_with_hydrated_block(
         attach_timings(&mut resp);
         return Ok(resp);
     }
+    // Only historical builds that take permits count against their caller's cap, and only the
+    // request that runs the build enters it: a request that joins a cached build never builds.
+    let capped = class == HydrationClass::HistoricalBlock && fetch_plan.needs_blocking_hydration();
+    let callers = state.hydration.callers().clone();
     let pool = BlockHydrationPermits::shared(state, class).queued(queued);
-    let build_result = build_block_result(pool, payload, fetch_plan);
+    let build_result = async move {
+        let caller = if capped {
+            callers
+                .enter()
+                .map_err(|CallerBusy| BlockResultBuildError::CallerBusy)?
+        } else {
+            None
+        };
+        build_block_result(pool.for_caller(caller), payload, fetch_plan).await
+    };
 
     let cache_key_for_errors = cache_key.clone();
     let built = match cache_key {
@@ -1588,6 +1614,12 @@ async fn respond_with_hydrated_block(
             attach_timings(&mut resp);
             Ok(resp)
         }
+        Err(err) if matches!(err.as_ref(), BlockResultBuildError::CallerBusy) => {
+            route.rpc_error();
+            let mut resp = caller_cap::busy_response(id);
+            attach_timings(&mut resp);
+            Ok(resp)
+        }
         Err(err) => {
             let BlockResultBuildError::Failed(message) = err.as_ref() else {
                 unreachable!()
@@ -1608,6 +1640,8 @@ impl From<BlockResultBuildError> for RecentBuildError {
                 Self::UnsupportedTransactionVersion(version)
             }
             BlockResultBuildError::Overloaded(overload) => Self::Overloaded(overload),
+            // Recent-store builds are head-cache builds, which the caller cap does not cover.
+            BlockResultBuildError::CallerBusy => Self::Failed(CallerBusy.to_string()),
             BlockResultBuildError::Failed(message) => Self::Failed(message),
         }
     }
@@ -1736,6 +1770,10 @@ async fn respond_from_recent_store(
         Err(BlockResultBuildError::Overloaded(overload)) => {
             get_block_overload_response(id, route, overload)
         }
+        Err(BlockResultBuildError::CallerBusy) => {
+            route.rpc_error();
+            caller_cap::busy_response(id)
+        }
         Err(BlockResultBuildError::Failed(message)) => {
             error!("Failed to build block {} response: {}", slot, message);
             json_rpc_internal_error_response(id)
@@ -1760,6 +1798,7 @@ pub(crate) async fn prebuild_recent_block(
         parallelism: state.get_block_hydration_parallelism,
         lead: Some(BlockPermit::Prebuild { _permit: lead }),
         queued: None,
+        caller: None,
     };
     let build = {
         let head = head.clone();
@@ -4051,3 +4090,6 @@ mod tests {
         assert_eq!(message, "Block not available for slot 1");
     }
 }
+
+#[cfg(test)]
+mod caller_cap_tests;

@@ -35,6 +35,7 @@ use crate::config::{ClickHouseScope, ClickHouseTransport, RpcConfig};
 use crate::genesis;
 use crate::get_transaction_primary_cache::PrimaryTransactionCache;
 use crate::handlers::handle_json_rpc_with_headers;
+use crate::hydration_admission::caller_cap::{CallerCap, CallerLimits};
 use crate::hydration_admission::{HydrationAdmission, HydrationLimits};
 use crate::metrics;
 use crate::metrics::metrics_handler;
@@ -236,7 +237,8 @@ fn hydration_admission(args: &RpcConfig) -> RpcResult<HydrationAdmission> {
         transaction_reserve: args.hydration_transaction_reserve,
         get_block: args.get_block_hydration_max_permits,
         historical: args.get_block_hydration_historical_permits,
-    });
+    })
+    .with_caller_cap(caller_cap(args)?);
     let limits = admission.limits();
     if limits != HydrationLimits::shared(total).effective() {
         info!(
@@ -248,6 +250,31 @@ fn hydration_admission(args: &RpcConfig) -> RpcResult<HydrationAdmission> {
         );
     }
     Ok(admission)
+}
+
+/// The per-caller cap of historical getBlock builds. Its caller header must be captured.
+fn caller_cap(args: &RpcConfig) -> RpcResult<CallerCap> {
+    let limits = CallerLimits {
+        permits: args.get_block_hydration_historical_permits_per_caller,
+        waiters: args.get_block_hydration_historical_waiters_per_caller,
+        header: args.get_block_hydration_caller_header,
+    };
+    if limits.permits == 0 {
+        return Ok(CallerCap::default());
+    }
+    if !args.hydration_caller_header_captured() {
+        return Err(RpcError::Config(
+            "GET_BLOCK_HYDRATION_CALLER_HEADER must be listed in METRICS_CAPTURE_HEADERS"
+                .to_string(),
+        ));
+    }
+    info!(
+        permits = limits.permits,
+        waiters = limits.waiters,
+        header = ?limits.header,
+        "Per-caller historical getBlock permit cap enabled"
+    );
+    Ok(CallerCap::new(limits))
 }
 
 fn backend_admission(args: &RpcConfig) -> Option<Arc<BackendAdmission>> {
@@ -1506,6 +1533,30 @@ mod tests {
         assert!(super::get_block_queue(&cfg).is_err());
         cfg.get_block_queue_min_remaining_ms = cfg.rpc_request_timeout_ms - 1;
         assert!(super::get_block_queue(&cfg).is_ok());
+    }
+
+    #[test]
+    fn caller_cap_needs_a_captured_caller_header() {
+        use crate::hydration_admission::caller_cap::{CallerHeader, CallerLimits};
+        use clap::Parser;
+
+        let _env_lock = crate::config::ENV_TEST_LOCK.lock().expect("env lock");
+        let mut cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        let admission = super::hydration_admission(&cfg).expect("defaults");
+        assert_eq!(admission.callers().limits(), None);
+        cfg.get_block_hydration_historical_permits_per_caller = 4;
+        cfg.get_block_hydration_historical_waiters_per_caller = 8;
+        assert!(super::hydration_admission(&cfg).is_err());
+        cfg.metrics_capture_headers = vec!["X-Account-ID".to_string()];
+        let admission = super::hydration_admission(&cfg).expect("caller cap");
+        assert_eq!(
+            admission.callers().limits(),
+            Some(CallerLimits {
+                permits: 4,
+                waiters: 8,
+                header: CallerHeader::AccountId,
+            })
+        );
     }
 
     #[test]
