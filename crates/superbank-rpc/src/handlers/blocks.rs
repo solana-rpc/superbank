@@ -144,6 +144,8 @@ impl GetBlockFetchPlan {
 enum BlockResultBuildError {
     UnsupportedTransactionVersion(u8),
     Overloaded(GetBlockOverload),
+    /// The build's caller is at its cap with the most waiting builds allowed.
+    CallerBusy,
     Failed(String),
 }
 
@@ -1538,26 +1540,21 @@ async fn respond_with_hydrated_block(
         attach_timings(&mut resp);
         return Ok(resp);
     }
-    // Only historical builds that take permits count against their caller's cap.
-    let caller =
-        if class == HydrationClass::HistoricalBlock && fetch_plan.needs_blocking_hydration() {
-            state.hydration.callers().enter()
+    // Only historical builds that take permits count against their caller's cap, and only the
+    // request that runs the build enters it: a request that joins a cached build never builds.
+    let capped = class == HydrationClass::HistoricalBlock && fetch_plan.needs_blocking_hydration();
+    let callers = state.hydration.callers().clone();
+    let pool = BlockHydrationPermits::shared(state, class).queued(queued);
+    let build_result = async move {
+        let caller = if capped {
+            callers
+                .enter()
+                .map_err(|CallerBusy| BlockResultBuildError::CallerBusy)?
         } else {
-            Ok(None)
+            None
         };
-    let caller = match caller {
-        Ok(caller) => caller,
-        Err(CallerBusy) => {
-            route.rpc_error();
-            let mut resp = caller_cap::busy_response(id);
-            attach_timings(&mut resp);
-            return Ok(resp);
-        }
+        build_block_result(pool.for_caller(caller), payload, fetch_plan).await
     };
-    let pool = BlockHydrationPermits::shared(state, class)
-        .queued(queued)
-        .for_caller(caller);
-    let build_result = build_block_result(pool, payload, fetch_plan);
 
     let cache_key_for_errors = cache_key.clone();
     let built = match cache_key {
@@ -1617,6 +1614,12 @@ async fn respond_with_hydrated_block(
             attach_timings(&mut resp);
             Ok(resp)
         }
+        Err(err) if matches!(err.as_ref(), BlockResultBuildError::CallerBusy) => {
+            route.rpc_error();
+            let mut resp = caller_cap::busy_response(id);
+            attach_timings(&mut resp);
+            Ok(resp)
+        }
         Err(err) => {
             let BlockResultBuildError::Failed(message) = err.as_ref() else {
                 unreachable!()
@@ -1637,6 +1640,8 @@ impl From<BlockResultBuildError> for RecentBuildError {
                 Self::UnsupportedTransactionVersion(version)
             }
             BlockResultBuildError::Overloaded(overload) => Self::Overloaded(overload),
+            // Recent-store builds are head-cache builds, which the caller cap does not cover.
+            BlockResultBuildError::CallerBusy => Self::Failed(CallerBusy.to_string()),
             BlockResultBuildError::Failed(message) => Self::Failed(message),
         }
     }
@@ -1764,6 +1769,10 @@ async fn respond_from_recent_store(
         }
         Err(BlockResultBuildError::Overloaded(overload)) => {
             get_block_overload_response(id, route, overload)
+        }
+        Err(BlockResultBuildError::CallerBusy) => {
+            route.rpc_error();
+            caller_cap::busy_response(id)
         }
         Err(BlockResultBuildError::Failed(message)) => {
             error!("Failed to build block {} response: {}", slot, message);

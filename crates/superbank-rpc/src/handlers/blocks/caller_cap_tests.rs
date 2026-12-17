@@ -117,3 +117,87 @@ async fn a_capped_caller_waits_or_is_shed_while_another_caller_builds() {
     drop(holder);
     assert_eq!(callers.callers(), 0);
 }
+
+/// A request that joins another request's response-cache build never builds, so its caller's
+/// cap must neither count it as a waiter nor shed it.
+#[tokio::test]
+async fn a_request_that_joins_a_cached_build_is_not_shed() {
+    let mut state = state();
+    Arc::get_mut(&mut state)
+        .expect("unique state")
+        .block_response_cache = crate::block_response_cache::BlockResponseCache::new(64 << 20);
+    let callers = state.hydration.callers();
+    let mut holder = callers.enter_as("acct-a").unwrap().unwrap();
+    let held = holder.lead().await.expect("A's only slot");
+
+    let spawn_cached = |state: &Arc<AppState>| {
+        let state = state.clone();
+        let labels = RequestHeaderMetricLabels {
+            x_account_id: Some("acct-a".to_string()),
+            ..RequestHeaderMetricLabels::disabled()
+        };
+        tokio::spawn(with_request_metric_labels(labels, async move {
+            let plan = GetBlockFetchPlan::new(&RpcBlockConfig {
+                encoding: Some(UiTransactionEncoding::Json),
+                transaction_details: Some(TransactionDetails::Full),
+                max_supported_transaction_version: Some(1),
+                ..Default::default()
+            });
+            let payload =
+                StoredBlockPayload::Full(crate::tests::large_synthetic_block_record(64, true));
+            let response = respond_with_hydrated_block(
+                &state,
+                json!(1),
+                &mut RouteMetric::for_state("getBlock", &state),
+                4_242,
+                payload,
+                plan,
+                BlockResponseOptions {
+                    cache_key: Some(plan.cache_key(4_242, CommitmentLevel::Finalized)),
+                    timings: None,
+                    class: HydrationClass::HistoricalBlock,
+                    queued: None,
+                },
+            )
+            .await
+            .expect("response");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            serde_json::from_slice::<Value>(&body).expect("JSON-RPC body")
+        }))
+    };
+
+    // The leader waits at A's cap inside the response-cache build.
+    let leader = spawn_cached(&state);
+    tokio::time::timeout(DONE, async {
+        while callers.waiting("acct-a") == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the leader waits at its cap");
+
+    // A second request for the same block joins the leader's build.
+    let joiner = spawn_cached(&state);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(held);
+    let joined = tokio::time::timeout(DONE, joiner)
+        .await
+        .expect("joiner")
+        .expect("task");
+    let led = tokio::time::timeout(DONE, leader)
+        .await
+        .expect("leader")
+        .expect("task");
+    assert_eq!(
+        led["result"]["transactions"].as_array().map(Vec::len),
+        Some(64)
+    );
+    assert_eq!(
+        joined["result"]["transactions"].as_array().map(Vec::len),
+        Some(64),
+        "the joiner was answered {joined}"
+    );
+    drop(holder);
+}
