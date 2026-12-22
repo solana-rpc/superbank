@@ -1051,6 +1051,7 @@ pub struct Metrics {
     hydration_permit_waiters: Family<HydrationPermitLabels, Gauge>,
     hydration_permits_limit: Gauge,
     hydration_permits_in_use: Gauge,
+    get_block_hydration_caller_cap: Family<CallerCapLabels, Counter>,
     /// The shared hydration permits, read at scrape time for `hydration_permits_in_use`.
     hydration_admission: OnceLock<HydrationAdmission>,
 }
@@ -2076,6 +2077,12 @@ impl Metrics {
             "HYDRATION_CPU_CONCURRENCY permits held at scrape time, across all methods",
             hydration_permits_in_use.clone(),
         );
+        let get_block_hydration_caller_cap = Family::<CallerCapLabels, Counter>::default();
+        registry.register(
+            "get_block_hydration_caller_cap",
+            "Historical getBlock builds whose caller was at its permit cap, by whether they waited or were shed",
+            get_block_hydration_caller_cap.clone(),
+        );
 
         // Register process metrics to expose basic runtime health info (CPU, memory).
         if let Err(err) =
@@ -2309,6 +2316,7 @@ impl Metrics {
             hydration_permit_waiters,
             hydration_permits_limit,
             hydration_permits_in_use,
+            get_block_hydration_caller_cap,
             hydration_admission: OnceLock::new(),
         }
     }
@@ -4251,6 +4259,60 @@ pub(crate) fn get_block_request_shape_count_for_tests(
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct HydrationPermitLabels {
     method: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct CallerCapLabels {
+    outcome: &'static str,
+    x_endpoint: Option<String>,
+    x_rpc_node: Option<String>,
+    x_subscription_id: Option<String>,
+    x_account_id: Option<String>,
+}
+
+impl EncodeLabelSetTrait for CallerCapLabels {
+    fn encode(&self, mut encoder: LabelSetEncoder<'_>) -> Result<(), fmt::Error> {
+        encode_required_label(&mut encoder, "outcome", self.outcome)?;
+        encode_request_header_labels(
+            &mut encoder,
+            self.x_endpoint.as_deref(),
+            self.x_rpc_node.as_deref(),
+            self.x_subscription_id.as_deref(),
+            self.x_account_id.as_deref(),
+        )
+    }
+}
+
+/// Counts a historical getBlock build that found its caller at its cap: `waited` or `shed`.
+pub(crate) fn get_block_hydration_caller_cap(outcome: &'static str) {
+    let request_labels = current_request_metric_labels();
+    metrics()
+        .get_block_hydration_caller_cap
+        .get_or_create(&CallerCapLabels {
+            outcome,
+            x_endpoint: request_labels.x_endpoint,
+            x_rpc_node: request_labels.x_rpc_node,
+            x_subscription_id: request_labels.x_subscription_id,
+            x_account_id: request_labels.x_account_id,
+        })
+        .inc();
+}
+
+#[cfg(test)]
+pub(crate) fn get_block_hydration_caller_cap_count_for_tests(
+    outcome: &'static str,
+    x_account_id: &str,
+) -> u64 {
+    metrics()
+        .get_block_hydration_caller_cap
+        .get_or_create(&CallerCapLabels {
+            outcome,
+            x_endpoint: None,
+            x_rpc_node: None,
+            x_subscription_id: None,
+            x_account_id: Some(x_account_id.to_string()),
+        })
+        .get()
 }
 
 /// Exports the limit and the permits in use of the shared hydration pool. Only the first call

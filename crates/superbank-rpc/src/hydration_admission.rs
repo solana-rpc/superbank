@@ -10,6 +10,10 @@ use std::task::{Context, Poll};
 
 use tokio::sync::oneshot;
 
+use self::caller_cap::{CallerBuild, CallerCap, CallerSlot};
+
+pub(crate) mod caller_cap;
+
 /// The request class that a hydration permit is admitted under.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HydrationClass {
@@ -79,6 +83,7 @@ fn nonzero_or(value: usize, default: usize) -> usize {
 #[derive(Clone, Debug)]
 pub(crate) struct HydrationAdmission {
     inner: Arc<Inner>,
+    callers: CallerCap,
 }
 
 impl HydrationAdmission {
@@ -88,7 +93,18 @@ impl HydrationAdmission {
                 limits: limits.effective(),
                 state: Mutex::new(State::default()),
             }),
+            callers: CallerCap::default(),
         }
+    }
+
+    /// Caps the permits that each caller's historical getBlock builds hold.
+    pub(crate) fn with_caller_cap(self, callers: CallerCap) -> Self {
+        Self { callers, ..self }
+    }
+
+    /// The per-caller cap of historical getBlock builds; off by default.
+    pub(crate) fn callers(&self) -> &CallerCap {
+        &self.callers
     }
 
     /// Waits for one permit of `class`. Dropping the future gives up its place in the queue.
@@ -98,6 +114,36 @@ impl HydrationAdmission {
             class,
             waiting: None,
         }
+    }
+
+    /// Waits for a slot of the build's caller, if it has one, and then for a permit of `class`.
+    pub(crate) async fn acquire_for(
+        &self,
+        class: HydrationClass,
+        caller: Option<&mut CallerBuild>,
+    ) -> HydrationPermit {
+        let slot = match caller {
+            Some(caller) => caller.lead().await,
+            None => None,
+        };
+        let mut permit = self.acquire(class).await;
+        permit.caller = slot;
+        permit
+    }
+
+    /// A permit of `class` and a slot of the build's caller, if it has one, when both are free now.
+    pub(crate) fn try_acquire_for(
+        &self,
+        class: HydrationClass,
+        caller: Option<&CallerBuild>,
+    ) -> Option<HydrationPermit> {
+        let slot = match caller {
+            Some(caller) => Some(caller.try_extra()?),
+            None => None,
+        };
+        let mut permit = self.try_acquire(class)?;
+        permit.caller = slot;
+        Some(permit)
     }
 
     /// One permit of `class` if it is free now. It never goes before a waiter that could use it.
@@ -324,6 +370,8 @@ pub(crate) struct HydrationPermit {
     inner: Arc<Inner>,
     class: HydrationClass,
     armed: bool,
+    /// The slot of the build's caller under the per-caller cap, freed with the permit.
+    caller: Option<CallerSlot>,
 }
 
 impl HydrationPermit {
@@ -332,6 +380,7 @@ impl HydrationPermit {
             inner,
             class,
             armed: true,
+            caller: None,
         }
     }
 }
