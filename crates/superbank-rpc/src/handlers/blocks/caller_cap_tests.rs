@@ -201,3 +201,74 @@ async fn a_request_that_joins_a_cached_build_is_not_shed() {
     );
     drop(holder);
 }
+
+/// Review check: a cached build runs in its own task since #155. It must still read its
+/// request's caller, and a request dropped while its build waits at the cap must leave it.
+#[tokio::test]
+async fn review_a_dropped_cached_build_leaves_its_callers_cap() {
+    let mut state = state();
+    Arc::get_mut(&mut state)
+        .expect("unique state")
+        .block_response_cache = crate::block_response_cache::BlockResponseCache::new(64 << 20);
+    let callers = state.hydration.callers();
+    let mut holder = callers.enter_as("acct-a").unwrap().unwrap();
+    let held = holder.lead().await.expect("A's only slot");
+
+    let state2 = state.clone();
+    let labels = RequestHeaderMetricLabels {
+        x_account_id: Some("acct-a".to_string()),
+        ..RequestHeaderMetricLabels::disabled()
+    };
+    let request = tokio::spawn(with_request_metric_labels(labels, async move {
+        let plan = GetBlockFetchPlan::new(&RpcBlockConfig {
+            encoding: Some(UiTransactionEncoding::Json),
+            transaction_details: Some(TransactionDetails::Full),
+            max_supported_transaction_version: Some(1),
+            ..Default::default()
+        });
+        let payload =
+            StoredBlockPayload::Full(crate::tests::large_synthetic_block_record(64, true));
+        let _ = respond_with_hydrated_block(
+            &state2,
+            json!(1),
+            &mut RouteMetric::for_state("getBlock", &state2),
+            4_243,
+            payload,
+            plan,
+            BlockResponseOptions {
+                cache_key: Some(plan.cache_key(4_243, CommitmentLevel::Finalized)),
+                timings: None,
+                class: HydrationClass::HistoricalBlock,
+                queued: None,
+            },
+        )
+        .await;
+    }));
+    tokio::time::timeout(DONE, async {
+        while callers.waiting("acct-a") == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the detached build waits at A's cap, not at the shared missing cap");
+    assert_eq!(callers.waiting("missing"), 0);
+
+    request.abort();
+    let _ = request.await;
+    tokio::time::timeout(DONE, async {
+        while callers.waiting("acct-a") != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the dropped build leaves A's cap");
+    drop(held);
+    drop(holder);
+    tokio::time::timeout(DONE, async {
+        while callers.callers() != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("no caller entry is left");
+}
