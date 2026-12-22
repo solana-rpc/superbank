@@ -22,6 +22,11 @@ pub(crate) async fn with_request_deadline<T>(
     }
 }
 
+/// The current request deadline, so a task that the request spawns can keep it.
+pub(crate) fn current() -> Option<Instant> {
+    REQUEST_DEADLINE.try_with(|deadline| *deadline).ok()
+}
+
 /// The time left before the current request deadline, or `None` outside a request.
 pub(crate) fn remaining() -> Option<Duration> {
     REQUEST_DEADLINE

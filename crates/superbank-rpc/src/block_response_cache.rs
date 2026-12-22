@@ -9,7 +9,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::Bytes;
 use moka::future::Cache;
+use moka::notification::RemovalCause;
+use moka::policy::EvictionPolicy;
 use solana_transaction_status::{TransactionDetails, UiTransactionEncoding};
+
+use crate::hydration::waiters::{BuildWaiters, LiveWaiters, Waiter};
+
+/// A request still waited for the build that made the entry when it ended.
+pub(crate) const ORIGIN_REQUEST: &str = "request";
+/// No request waited for the build that made the entry when it ended.
+pub(crate) const ORIGIN_ABANDONED: &str = "abandoned";
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct BlockResponseCacheKey {
@@ -62,9 +71,25 @@ impl BlockResponseCacheKey {
 /// the key and the version byte, so this is a few MiB at most.
 const UNSUPPORTED_VERSION_MAX_ENTRIES: u64 = 65_536;
 
+/// A cached result, with its origin and whether a request other than its builder got it.
+#[derive(Clone)]
+struct CachedBlock {
+    bytes: Bytes,
+    read: Arc<AtomicBool>,
+    origin: &'static str,
+}
+
+impl CachedBlock {
+    fn read(self) -> Bytes {
+        self.read.store(true, Ordering::Relaxed);
+        self.bytes
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct BlockResponseCache {
-    inner: Option<Cache<BlockResponseCacheKey, Bytes>>,
+    inner: Option<Cache<BlockResponseCacheKey, CachedBlock>>,
+    waiters: Arc<BuildWaiters<BlockResponseCacheKey>>,
     /// Deterministic `-32015` results for finalized slots, keyed like `inner`.
     /// Only this error is remembered: it depends solely on the (immutable,
     /// count-validated) block and the request's shaping options. Misses and
@@ -75,11 +100,22 @@ pub(crate) struct BlockResponseCache {
 
 impl BlockResponseCache {
     pub(crate) fn new(max_bytes: u64) -> Self {
+        Self::with_policy(max_bytes, EvictionPolicy::tiny_lfu())
+    }
+
+    fn with_policy(max_bytes: u64, policy: EvictionPolicy) -> Self {
         let inner = (max_bytes > 0).then(|| {
             Cache::builder()
                 .max_capacity(max_bytes)
-                .weigher(|_key: &BlockResponseCacheKey, value: &Bytes| {
-                    value.len().try_into().unwrap_or(u32::MAX)
+                .eviction_policy(policy)
+                .weigher(|_key: &BlockResponseCacheKey, value: &CachedBlock| {
+                    value.bytes.len().try_into().unwrap_or(u32::MAX)
+                })
+                .eviction_listener(|_key, value: CachedBlock, cause: RemovalCause| {
+                    if cause.was_evicted() {
+                        let read = value.read.load(Ordering::Relaxed);
+                        crate::metrics::get_block_response_cache_evicted_entry(value.origin, read);
+                    }
                 })
                 .build()
         });
@@ -90,6 +126,7 @@ impl BlockResponseCache {
         });
         let cache = Self {
             inner,
+            waiters: Arc::default(),
             unsupported_versions,
             max_bytes,
         };
@@ -116,7 +153,7 @@ impl BlockResponseCache {
 
     pub(crate) async fn get(&self, key: &BlockResponseCacheKey) -> Option<Bytes> {
         let cache = self.inner.as_ref()?;
-        let value = cache.get(key).await;
+        let value = cache.get(key).await.map(CachedBlock::read);
         crate::metrics::get_block_response_cache_access(if value.is_some() {
             "hit"
         } else {
@@ -153,24 +190,53 @@ impl BlockResponseCache {
         crate::metrics::get_block_response_cache_access("error_insert");
     }
 
-    pub(crate) async fn get_or_try_insert_with<F, E>(
+    /// Counts a request as waiting for `key` until the guard drops; `None` when disabled. The
+    /// request future holds it, so a build learns when no request waits for its result.
+    pub(crate) fn wait(
+        &self,
+        key: &BlockResponseCacheKey,
+    ) -> Option<Waiter<BlockResponseCacheKey>> {
+        self.inner.as_ref()?;
+        Some(self.waiters.wait(key))
+    }
+
+    /// Returns the cached result or joins a running build; otherwise runs `init` with the
+    /// requests that wait for it (see [`BlockResponseCache::wait`]), or `None` when disabled.
+    pub(crate) async fn get_or_try_insert_with<F, Fut, E>(
         &self,
         key: BlockResponseCacheKey,
         init: F,
     ) -> Result<(Bytes, bool), Arc<E>>
     where
-        F: Future<Output = Result<Bytes, E>>,
+        F: FnOnce(Option<Arc<LiveWaiters>>) -> Fut,
+        Fut: Future<Output = Result<Bytes, E>>,
         E: Send + Sync + 'static,
     {
         let Some(cache) = self.inner.as_ref() else {
-            return init.await.map(|value| (value, true)).map_err(Arc::new);
+            return init(None)
+                .await
+                .map(|value| (value, true))
+                .map_err(Arc::new);
         };
         let evaluated = Arc::new(AtomicBool::new(false));
         let evaluated_by_this_request = evaluated.clone();
+        let waiters = self.waiters.clone();
+        let build_key = key.clone();
         let value = cache
             .try_get_with(key, async move {
                 evaluated_by_this_request.store(true, Ordering::Relaxed);
-                init.await
+                let build = waiters.build(&build_key);
+                let bytes = init(Some(build.live())).await?;
+                let origin = if build.live().any() {
+                    ORIGIN_REQUEST
+                } else {
+                    ORIGIN_ABANDONED
+                };
+                Ok(CachedBlock {
+                    bytes,
+                    read: Arc::default(),
+                    origin,
+                })
             })
             .await?;
         let evaluated = evaluated.load(Ordering::Relaxed);
@@ -183,6 +249,7 @@ impl BlockResponseCache {
             cache.run_pending_tasks().await;
         }
         self.publish_metrics();
+        let value = if evaluated { value.bytes } else { value.read() };
         Ok((value, evaluated))
     }
 
@@ -208,6 +275,19 @@ impl BlockResponseCache {
             cache.run_pending_tasks().await;
         }
     }
+
+    /// Least recently used entries go first, so a test knows which entry is evicted.
+    #[cfg(test)]
+    pub(crate) fn lru(max_bytes: u64) -> Self {
+        Self::with_policy(max_bytes, EvictionPolicy::lru())
+    }
+
+    /// The origin of an entry and whether another request read it, without reading it.
+    #[cfg(test)]
+    pub(crate) async fn origin(&self, key: &BlockResponseCacheKey) -> Option<(&'static str, bool)> {
+        let value = self.inner.as_ref()?.get(key).await?;
+        Some((value.origin, value.read.load(Ordering::Relaxed)))
+    }
 }
 
 #[cfg(test)]
@@ -232,7 +312,9 @@ mod tests {
     async fn disabled_cache_evaluates_every_request() {
         let cache = BlockResponseCache::new(0);
         let (value, evaluated) = cache
-            .get_or_try_insert_with(key(1), async { Ok::<_, ()>(Bytes::from_static(b"one")) })
+            .get_or_try_insert_with(key(1), |_| async {
+                Ok::<_, ()>(Bytes::from_static(b"one"))
+            })
             .await
             .expect("value");
         assert_eq!(value, Bytes::from_static(b"one"));
@@ -244,11 +326,15 @@ mod tests {
     async fn enabled_cache_reuses_serialized_result() {
         let cache = BlockResponseCache::new(1024);
         let (_, first_evaluated) = cache
-            .get_or_try_insert_with(key(1), async { Ok::<_, ()>(Bytes::from_static(b"one")) })
+            .get_or_try_insert_with(key(1), |_| async {
+                Ok::<_, ()>(Bytes::from_static(b"one"))
+            })
             .await
             .expect("first value");
         let (_, second_evaluated) = cache
-            .get_or_try_insert_with(key(1), async { Ok::<_, ()>(Bytes::from_static(b"two")) })
+            .get_or_try_insert_with(key(1), |_| async {
+                Ok::<_, ()>(Bytes::from_static(b"two"))
+            })
             .await
             .expect("second value");
         assert!(first_evaluated);
@@ -266,13 +352,13 @@ mod tests {
         let finalized = key(1);
 
         cache
-            .get_or_try_insert_with(confirmed, async {
+            .get_or_try_insert_with(confirmed, |_| async {
                 Ok::<_, ()>(Bytes::from_static(b"confirmed"))
             })
             .await
             .expect("confirmed value");
         cache
-            .get_or_try_insert_with(finalized.clone(), async {
+            .get_or_try_insert_with(finalized.clone(), |_| async {
                 Ok::<_, ()>(Bytes::from_static(b"finalized"))
             })
             .await
@@ -294,7 +380,7 @@ mod tests {
             let evaluations = evaluations.clone();
             tasks.push(tokio::spawn(async move {
                 cache
-                    .get_or_try_insert_with(key(2), async move {
+                    .get_or_try_insert_with(key(2), |_| async move {
                         evaluations.fetch_add(1, Ordering::Relaxed);
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         Ok::<_, ()>(Bytes::from_static(b"shared"))
@@ -312,6 +398,50 @@ mod tests {
         }
         assert_eq!(evaluations.load(Ordering::Relaxed), 1);
         assert_eq!(evaluated_count, 1);
+        // No request held `wait`, and the requests that joined the build read it.
+        assert_eq!(cache.origin(&key(2)).await, Some((ORIGIN_ABANDONED, true)));
+    }
+
+    #[tokio::test]
+    async fn evictions_count_the_origin_and_whether_another_request_read_the_entry() {
+        use crate::metrics::get_block_response_cache_evicted_entries as evicted;
+
+        let cache = BlockResponseCache::lru(10);
+        let read_request = evicted(ORIGIN_REQUEST, true);
+        let unread_abandoned = evicted(ORIGIN_ABANDONED, false);
+
+        // A request waits for the first build to its end; no request waits for the second.
+        let waiter = cache.wait(&key(1)).expect("enabled");
+        cache
+            .get_or_try_insert_with(key(1), |waiters| async move {
+                assert!(waiters.expect("enabled").any());
+                Ok::<_, ()>(Bytes::from_static(b"aaaaaa"))
+            })
+            .await
+            .expect("first value");
+        drop(waiter);
+        assert_eq!(cache.origin(&key(1)).await, Some((ORIGIN_REQUEST, false)));
+        assert!(cache.get(&key(1)).await.is_some());
+        cache
+            .get_or_try_insert_with(key(2), |waiters| async move {
+                assert!(!waiters.expect("enabled").any());
+                Ok::<_, ()>(Bytes::from_static(b"bbbbbb"))
+            })
+            .await
+            .expect("second value");
+        assert_eq!(cache.origin(&key(1)).await, None, "over budget");
+        assert_eq!(evicted(ORIGIN_REQUEST, true), read_request + 1);
+
+        cache
+            .get_or_try_insert_with(key(3), |_| async {
+                Ok::<_, ()>(Bytes::from_static(b"cccccc"))
+            })
+            .await
+            .expect("third value");
+        assert_eq!(cache.origin(&key(2)).await, None);
+        assert_eq!(evicted(ORIGIN_ABANDONED, false), unread_abandoned + 1);
+        assert!(cache.wait(&key(1)).is_some());
+        assert!(BlockResponseCache::new(0).wait(&key(1)).is_none());
     }
 
     #[tokio::test]
@@ -381,7 +511,7 @@ mod tests {
     async fn failed_values_are_not_cached() {
         let cache = BlockResponseCache::new(1024);
         let result = cache
-            .get_or_try_insert_with(key(3), async { Err::<Bytes, _>("failed") })
+            .get_or_try_insert_with(key(3), |_| async { Err::<Bytes, _>("failed") })
             .await;
         assert!(result.is_err());
         assert!(cache.get(&key(3)).await.is_none());

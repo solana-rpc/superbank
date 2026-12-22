@@ -16,6 +16,7 @@ use crate::admission::get_block_queue::GetBlockQueue;
 use crate::block_response_cache::BlockResponseCache;
 use crate::clickhouse::ClickHouseClient;
 use crate::get_transaction_primary_cache::PrimaryTransactionCache;
+use crate::hydration::cancel::PermitWaitCancel;
 use crate::hydration_admission::{HydrationAdmission, HydrationClass, HydrationPermit};
 use crate::metrics;
 use crate::processing::ProcessingError;
@@ -115,7 +116,10 @@ impl AppState {
         class: HydrationClass,
     ) -> HydrationPermit {
         let _wait = metrics::HydrationPermitWait::start(method);
-        self.hydration.acquire(class).await
+        let waiting = PermitWaitCancel::start(method);
+        let permit = self.hydration.acquire(class).await;
+        waiting.acquired();
+        permit
     }
 
     pub(crate) async fn resolve_latest_slot_with_source(

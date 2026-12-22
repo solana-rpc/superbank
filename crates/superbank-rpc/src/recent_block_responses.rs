@@ -14,13 +14,17 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::admission::get_block_queue::GetBlockOverload;
-use crate::block_response_cache::BlockResponseCacheKey;
+use crate::block_response_cache::{BlockResponseCacheKey, ORIGIN_ABANDONED, ORIGIN_REQUEST};
 use crate::head_cache::{HeadBankEvent, HeadBankEventKind, HeadCache, recv_bank_event};
+use crate::hydration::waiters::{BuildWaiters, LiveWaiters, Waiter};
 use crate::metrics;
 use crate::state::AppState;
 
 /// A queued prebuild is dropped once this many newer slots have been confirmed.
 const PREBUILD_MAX_LAG_SLOTS: u64 = 8;
+
+/// A prebuild made the entry.
+const ORIGIN_PREBUILD: &str = "prebuild";
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct RecentBlockKey {
@@ -83,10 +87,24 @@ impl RecentAccess {
     }
 }
 
+/// Who asks the store for a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Caller {
+    Request,
+    Prebuild,
+}
+
 type BuildOutcome = Option<Result<Bytes, Arc<RecentBuildError>>>;
 
+/// A stored result, with its origin and whether a request other than its builder got it.
+struct Stored {
+    bytes: Bytes,
+    origin: &'static str,
+    read: bool,
+}
+
 enum Entry {
-    Ready(Bytes),
+    Ready(Stored),
     Building {
         id: u64,
         done: watch::Receiver<BuildOutcome>,
@@ -106,13 +124,17 @@ impl Blocks {
         self.slots.get(&key.slot())?.get(key)
     }
 
+    fn entry_mut(&mut self, key: &RecentBlockKey) -> Option<&mut Entry> {
+        self.slots.get_mut(&key.slot())?.get_mut(key)
+    }
+
     fn is_building(&self, key: &RecentBlockKey, id: u64) -> bool {
         matches!(self.entry(key), Some(Entry::Building { id: current, .. }) if *current == id)
     }
 
     fn insert(&mut self, key: RecentBlockKey, entry: Entry) {
-        if let Entry::Ready(bytes) = &entry {
-            self.resident_bytes += bytes.len() as u64;
+        if let Entry::Ready(stored) = &entry {
+            self.resident_bytes += stored.bytes.len() as u64;
             self.ready_entries += 1;
         }
         let replaced = self.slots.entry(key.slot()).or_default().insert(key, entry);
@@ -143,11 +165,12 @@ impl Blocks {
     }
 
     fn forget(&mut self, entry: &Entry) -> bool {
-        let Entry::Ready(bytes) = entry else {
+        let Entry::Ready(stored) = entry else {
             return false;
         };
-        self.resident_bytes -= bytes.len() as u64;
+        self.resident_bytes -= stored.bytes.len() as u64;
         self.ready_entries -= 1;
+        metrics::get_block_recent_store_evicted_entry(stored.origin, stored.read);
         true
     }
 }
@@ -162,6 +185,7 @@ struct Inner {
     max_bytes: u64,
     blocks: Mutex<Blocks>,
     demand: ShapeDemand,
+    waiters: Arc<BuildWaiters<RecentBlockKey>>,
 }
 
 impl Inner {
@@ -178,7 +202,13 @@ impl Inner {
     }
 
     /// Stores a finished build unless an event removed its entry meanwhile.
-    fn finish(&self, key: &RecentBlockKey, id: u64, result: &Result<Bytes, Arc<RecentBuildError>>) {
+    fn finish(
+        &self,
+        key: &RecentBlockKey,
+        id: u64,
+        origin: &'static str,
+        result: &Result<Bytes, Arc<RecentBuildError>>,
+    ) {
         let mut blocks = self.lock();
         if !blocks.is_building(key, id) {
             return;
@@ -186,13 +216,26 @@ impl Inner {
         blocks.remove_where(key.slot(), |other, _| other == key);
         if let Ok(bytes) = result {
             if bytes.len() as u64 <= self.max_bytes {
-                blocks.insert(key.clone(), Entry::Ready(bytes.clone()));
+                let stored = Stored {
+                    bytes: bytes.clone(),
+                    origin,
+                    read: false,
+                };
+                blocks.insert(key.clone(), Entry::Ready(stored));
                 self.evict_to_budget(&mut blocks);
             } else {
                 metrics::get_block_recent_store_evictions("capacity", 1);
+                metrics::get_block_recent_store_evicted_entry(origin, false);
             }
         }
         self.publish(&blocks);
+    }
+
+    /// A request that waited for a build got its result.
+    fn mark_read(&self, key: &RecentBlockKey) {
+        if let Some(Entry::Ready(stored)) = self.lock().entry_mut(key) {
+            stored.read = true;
+        }
     }
 
     /// Evicts the lowest slots first: newer blocks are the ones still being requested.
@@ -207,8 +250,8 @@ impl Inner {
             let victims: Vec<_> = blocks.slots[&slot]
                 .iter()
                 .filter_map(|(key, entry)| match entry {
-                    Entry::Ready(bytes) if freed < over => {
-                        freed += bytes.len() as u64;
+                    Entry::Ready(stored) if freed < over => {
+                        freed += stored.bytes.len() as u64;
                         Some(key.clone())
                     }
                     _ => None,
@@ -254,6 +297,7 @@ impl RecentBlockResponses {
                 max_bytes,
                 blocks: Mutex::default(),
                 demand: ShapeDemand::default(),
+                waiters: Arc::default(),
             })
         });
         let store = Self { inner };
@@ -274,26 +318,39 @@ impl RecentBlockResponses {
             .is_some_and(|inner| inner.lock().entry(key).is_some())
     }
 
-    /// Returns the stored bytes, joins a running build, or runs one in the calling task.
+    /// Counts a request as waiting for `key` until the guard drops; `None` when disabled. The
+    /// request future holds it, so a build learns when no request waits for its result.
+    pub(crate) fn wait(&self, key: &RecentBlockKey) -> Option<Waiter<RecentBlockKey>> {
+        Some(self.inner.as_ref()?.waiters.wait(key))
+    }
+
+    /// Returns the stored bytes, joins a running build, or runs one in the calling task. A
+    /// request's build gets the requests that wait for it (see [`RecentBlockResponses::wait`]).
     /// Errors reach the requests waiting on that build and are never stored.
-    pub(crate) async fn get_or_build<F>(
+    pub(crate) async fn get_or_build<B, F>(
         &self,
         key: RecentBlockKey,
-        build: F,
+        caller: Caller,
+        build: B,
     ) -> Result<(Bytes, RecentAccess), Arc<RecentBuildError>>
     where
+        B: FnOnce(Option<Arc<LiveWaiters>>) -> F,
         F: Future<Output = Result<Bytes, RecentBuildError>> + Send + 'static,
     {
         let Some(inner) = self.inner.as_ref() else {
-            return build
+            return build(None)
                 .await
                 .map(|bytes| (bytes, RecentAccess::Built))
                 .map_err(Arc::new);
         };
+        let request = caller == Caller::Request;
         let (mut done, access, owned) = {
             let mut blocks = inner.lock();
-            match blocks.entry(&key) {
-                Some(Entry::Ready(bytes)) => return Ok((bytes.clone(), RecentAccess::Hit)),
+            match blocks.entry_mut(&key) {
+                Some(Entry::Ready(stored)) => {
+                    stored.read |= request;
+                    return Ok((stored.bytes.clone(), RecentAccess::Hit));
+                }
                 Some(Entry::Building { done, .. }) => {
                     let done = done.clone();
                     drop(blocks);
@@ -314,7 +371,7 @@ impl RecentBlockResponses {
                     );
                     let guard = BuildGuard {
                         inner: inner.clone(),
-                        key,
+                        key: key.clone(),
                         id,
                         armed: true,
                     };
@@ -323,7 +380,8 @@ impl RecentBlockResponses {
             }
         };
         if let Some((guard, sender, build)) = owned {
-            return run_build(guard, sender, build)
+            let waiters = request.then(|| inner.waiters.build(&guard.key));
+            return run_build(guard, sender, waiters, build)
                 .await
                 .map(|bytes| (bytes, RecentAccess::Built));
         }
@@ -331,6 +389,9 @@ impl RecentBlockResponses {
             Ok(outcome) => outcome.clone(),
             Err(_) => None,
         };
+        if request && matches!(outcome, Some(Ok(_))) {
+            inner.mark_read(&key);
+        }
         outcome
             // The owner was cancelled. Request callers fall through to the ordinary head path.
             .unwrap_or_else(|| Err(Arc::new(RecentBuildError::Unavailable)))
@@ -378,6 +439,11 @@ impl RecentBlockResponses {
         };
         let mut blocks = inner.lock();
         let evicted = blocks.ready_entries;
+        for entry in blocks.slots.values().flat_map(HashMap::values) {
+            if let Entry::Ready(stored) = entry {
+                metrics::get_block_recent_store_evicted_entry(stored.origin, stored.read);
+            }
+        }
         let next_id = blocks.next_id;
         *blocks = Blocks {
             next_id,
@@ -389,6 +455,15 @@ impl RecentBlockResponses {
         inner.publish(&blocks);
     }
 
+    /// The origin of a stored result and whether another request read it, without reading it.
+    #[cfg(test)]
+    pub(crate) fn origin(&self, key: &RecentBlockKey) -> Option<(&'static str, bool)> {
+        match self.inner.as_ref()?.lock().entry(key)? {
+            Entry::Ready(stored) => Some((stored.origin, stored.read)),
+            Entry::Building { .. } => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn resident(&self) -> (u64, u64) {
         self.inner.as_ref().map_or((0, 0), |inner| {
@@ -398,16 +473,26 @@ impl RecentBlockResponses {
     }
 }
 
-async fn run_build<F>(
+/// `waiters` is `None` for a prebuild, which no request started.
+async fn run_build<B, F>(
     mut guard: BuildGuard,
     done: watch::Sender<BuildOutcome>,
-    build: F,
+    waiters: Option<Waiter<RecentBlockKey>>,
+    build: B,
 ) -> Result<Bytes, Arc<RecentBuildError>>
 where
+    B: FnOnce(Option<Arc<LiveWaiters>>) -> F,
     F: Future<Output = Result<Bytes, RecentBuildError>>,
 {
-    let result = build.await.map_err(Arc::new);
-    guard.inner.finish(&guard.key, guard.id, &result);
+    let result = build(waiters.as_ref().map(Waiter::live))
+        .await
+        .map_err(Arc::new);
+    let origin = match waiters.as_ref().map(|waiters| waiters.live().any()) {
+        None => ORIGIN_PREBUILD,
+        Some(true) => ORIGIN_REQUEST,
+        Some(false) => ORIGIN_ABANDONED,
+    };
+    guard.inner.finish(&guard.key, guard.id, origin, &result);
     guard.armed = false;
     done.send_replace(Some(result.clone()));
     result
@@ -950,7 +1035,9 @@ mod tests {
 
     async fn fill(store: &RecentBlockResponses, key: RecentBlockKey, body: &'static [u8]) {
         let (bytes, access) = store
-            .get_or_build(key, async move { Ok(Bytes::from_static(body)) })
+            .get_or_build(key, Caller::Request, |_| async move {
+                Ok(Bytes::from_static(body))
+            })
             .await
             .expect("built");
         assert_eq!((bytes.as_ref(), access), (body, RecentAccess::Built));
@@ -958,7 +1045,9 @@ mod tests {
 
     async fn stored(store: &RecentBlockResponses, key: RecentBlockKey) -> Option<Bytes> {
         let (bytes, access) = store
-            .get_or_build(key, async { Err(RecentBuildError::Unavailable) })
+            .get_or_build(key, Caller::Request, |_| async {
+                Err(RecentBuildError::Unavailable)
+            })
             .await
             .ok()?;
         assert_eq!(access, RecentAccess::Hit);
@@ -1012,7 +1101,7 @@ mod tests {
                 let builds = builds.clone();
                 tokio::spawn(async move {
                     store
-                        .get_or_build(key(2, 1), async move {
+                        .get_or_build(key(2, 1), Caller::Request, |_| async move {
                             builds.fetch_add(1, Ordering::Relaxed);
                             tokio::time::sleep(Duration::from_millis(20)).await;
                             Ok(Bytes::from_static(b"shared"))
@@ -1031,6 +1120,8 @@ mod tests {
         assert_eq!(builds.load(Ordering::Relaxed), 1);
         assert_eq!(built, 1);
         assert_eq!(store.resident(), (1, 6));
+        // No request held `wait`, and the merged requests got the result.
+        assert_eq!(store.origin(&key(2, 1)), Some((ORIGIN_ABANDONED, true)));
     }
 
     #[tokio::test]
@@ -1039,7 +1130,7 @@ mod tests {
         let builds = Arc::new(AtomicUsize::new(0));
         let attempt = || {
             let builds = builds.clone();
-            store.get_or_build(key(3, 1), async move {
+            store.get_or_build(key(3, 1), Caller::Request, |_| async move {
                 builds.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 Err(RecentBuildError::UnsupportedTransactionVersion(0))
@@ -1106,7 +1197,7 @@ mod tests {
             let store = store.clone();
             tokio::spawn(async move {
                 store
-                    .get_or_build(key(4, 1), async move {
+                    .get_or_build(key(4, 1), Caller::Request, |_| async move {
                         wait.await.ok();
                         Ok(Bytes::from_static(b"stale"))
                     })
@@ -1135,7 +1226,7 @@ mod tests {
             let store = store.clone();
             tokio::spawn(async move {
                 store
-                    .get_or_build(key(6, 1), async move {
+                    .get_or_build(key(6, 1), Caller::Request, |_| async move {
                         wait.await.ok();
                         Ok(Bytes::from_static(b"block"))
                     })
@@ -1152,7 +1243,7 @@ mod tests {
             let store = store.clone();
             tokio::spawn(async move {
                 store
-                    .get_or_build(key(6, 1), async move {
+                    .get_or_build(key(6, 1), Caller::Request, |_| async move {
                         let _permit = permit;
                         Err(RecentBuildError::Unavailable)
                     })
@@ -1193,7 +1284,7 @@ mod tests {
             let store = store.clone();
             tokio::spawn(async move {
                 store
-                    .get_or_build(key(7, 1), async move {
+                    .get_or_build(key(7, 1), Caller::Request, |_| async move {
                         let _signal = DropSignal(Some(dropped));
                         std::future::pending::<()>().await;
                         Ok(Bytes::new())
@@ -1211,7 +1302,7 @@ mod tests {
             let store = store.clone();
             tokio::spawn(async move {
                 store
-                    .get_or_build(key(7, 1), async move {
+                    .get_or_build(key(7, 1), Caller::Request, |_| async move {
                         let _permit = permit;
                         Err(RecentBuildError::Unavailable)
                     })
@@ -1245,6 +1336,62 @@ mod tests {
         fill(&store, key(23, 1), b"too large for it").await;
         assert!(!store.contains(&key(23, 1)));
         assert_eq!(store.resident(), (2, 8));
+    }
+
+    #[tokio::test]
+    async fn evictions_count_the_origin_and_whether_another_request_read_the_entry() {
+        use crate::metrics::get_block_recent_store_evicted_entries as evicted;
+        let counts = || {
+            [
+                evicted(ORIGIN_REQUEST, true),
+                evicted(ORIGIN_ABANDONED, false),
+                evicted(ORIGIN_PREBUILD, false),
+                evicted(ORIGIN_PREBUILD, true),
+            ]
+        };
+        let before = counts();
+        let store = RecentBlockResponses::new(1024);
+        let built = |slot, caller, body: &'static [u8], waited: Option<bool>| {
+            store.get_or_build(key(slot, 1), caller, move |waiters| async move {
+                assert_eq!(waiters.map(|waiters| waiters.any()), waited);
+                Ok(Bytes::from_static(body))
+            })
+        };
+
+        // A request waits to the end of its build; another request reads the result.
+        let waiter = store.wait(&key(30, 1)).expect("enabled");
+        built(30, Caller::Request, b"request", Some(true))
+            .await
+            .unwrap();
+        drop(waiter);
+        assert_eq!(store.origin(&key(30, 1)), Some((ORIGIN_REQUEST, false)));
+        assert!(stored(&store, key(30, 1)).await.is_some());
+        assert_eq!(store.origin(&key(30, 1)), Some((ORIGIN_REQUEST, true)));
+        // No request waits for this build any more.
+        built(31, Caller::Request, b"abandoned", Some(false))
+            .await
+            .unwrap();
+        assert_eq!(store.origin(&key(31, 1)), Some((ORIGIN_ABANDONED, false)));
+        // A request reads one prebuild; a prebuild that finds the other is not a read.
+        built(32, Caller::Prebuild, b"prebuild", None)
+            .await
+            .unwrap();
+        built(33, Caller::Prebuild, b"prebuild", None)
+            .await
+            .unwrap();
+        assert!(stored(&store, key(32, 1)).await.is_some());
+        let (_, access) = built(33, Caller::Prebuild, b"unused", None).await.unwrap();
+        assert_eq!(access, RecentAccess::Hit);
+        assert_eq!(store.origin(&key(33, 1)), Some((ORIGIN_PREBUILD, false)));
+
+        store.apply_event(event(31, 9, HeadBankEventKind::Evicted));
+        store.clear("lagged");
+        let after = counts();
+        for (index, (after, before)) in after.into_iter().zip(before).enumerate() {
+            // Other tests also evict request and abandoned results.
+            assert!(after > before, "{index}");
+            assert!(index < 2 || after == before + 1, "{index}");
+        }
     }
 
     #[test]
