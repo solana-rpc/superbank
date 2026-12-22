@@ -34,7 +34,7 @@ use crate::metrics;
 use crate::rpc::{
     JSON_RPC_REQUEST_TIMEOUT_CODE, JSON_RPC_REQUEST_TIMEOUT_MESSAGE, JsonRpcHttp503,
     JsonRpcInboundRequest, JsonRpcRequest, is_http_503_eligible_json_rpc_error,
-    json_rpc_error_response,
+    json_rpc_error_response, with_http_503_marker,
 };
 use crate::state::AppState;
 use crate::util::{add_superbank_response_metrics_headers, extract_downstream_timings};
@@ -716,7 +716,23 @@ struct RequestParseError {
     message: &'static str,
 }
 
-type BatchItemResponse = Value;
+/// A batch entry's response and whether it makes the whole batch HTTP 503 under
+/// `--emit-http-errors`. The entry's own marker decides; an unmarked entry is judged by its body.
+struct BatchItemResponse {
+    value: Value,
+    http_503: bool,
+}
+
+impl BatchItemResponse {
+    fn new(value: Value, marker: Option<JsonRpcHttp503>) -> Self {
+        let http_503 = marker.map_or_else(
+            || json_rpc_response_item_has_http_503_error(&value),
+            |JsonRpcHttp503(eligible)| eligible,
+        );
+        Self { value, http_503 }
+    }
+}
+
 type BatchItemTaskResult = Result<BatchItemResponse, StatusCode>;
 type BatchTaskOutput = (usize, Value, BatchItemTaskResult);
 
@@ -852,7 +868,7 @@ async fn promote_http_status_for_json_rpc_errors(
     promote_http_status_by_scanning_body(response).await
 }
 
-/// Fallback for responses the builders did not mark, such as batch arrays.
+/// Fallback for responses without a marker.
 async fn promote_http_status_by_scanning_body(response: Response) -> Response {
     let (mut parts, body) = response.into_parts();
     let bytes = match to_bytes(body, usize::MAX).await {
@@ -1289,11 +1305,12 @@ async fn execute_batch_requests(
                     .matches(&request.method, request.params.as_deref())
                 {
                     observe_parameter_filter_match(&request.method);
-                    responses[idx] = Some(parameter_filter_response_value(
+                    let value = parameter_filter_response_value(
                         request.id.unwrap_or(Value::Null),
                         request.method,
                         request.params.unwrap_or_default(),
-                    ));
+                    );
+                    responses[idx] = Some(BatchItemResponse::new(value, None));
                     continue;
                 }
 
@@ -1327,12 +1344,16 @@ async fn execute_batch_requests(
                         Ok(response) => response,
                         Err(status) => return (idx, response_id, Err(status)),
                     };
-                    let parsed = response_to_json_value(response).await;
+                    let marker = response.extensions().get::<JsonRpcHttp503>().copied();
+                    let parsed = response_to_json_value(response)
+                        .await
+                        .map(|value| BatchItemResponse::new(value, marker));
                     (idx, response_id, parsed)
                 });
             }
             Err(err) => {
-                responses[idx] = Some(json_rpc_error_value(err.id, err.code, err.message, None));
+                let value = json_rpc_error_value(err.id, err.code, err.message, None);
+                responses[idx] = Some(BatchItemResponse::new(value, None));
             }
         }
     }
@@ -1347,12 +1368,8 @@ async fn execute_batch_requests(
                     status = status.as_u16(),
                     "Batch item returned invalid JSON-RPC response"
                 );
-                responses[idx] = Some(json_rpc_error_value(
-                    response_id,
-                    -32603,
-                    "Internal error",
-                    None,
-                ));
+                let value = json_rpc_error_value(response_id, -32603, "Internal error", None);
+                responses[idx] = Some(BatchItemResponse::new(value, None));
             }
             Err(err) => {
                 error!("Batch item task failed: {err}");
@@ -1367,11 +1384,14 @@ async fn execute_batch_requests(
     }
 
     let mut response_values = Vec::with_capacity(batch_len);
-    for value in responses.into_iter().flatten() {
-        response_values.push(value);
+    let mut http_503 = false;
+    for item in responses.into_iter().flatten() {
+        http_503 |= item.http_503;
+        response_values.push(item.value);
     }
 
-    Ok(Json(Value::Array(response_values)).into_response())
+    let response = Json(Value::Array(response_values)).into_response();
+    Ok(with_http_503_marker(response, http_503))
 }
 
 async fn handle_batch_request(
