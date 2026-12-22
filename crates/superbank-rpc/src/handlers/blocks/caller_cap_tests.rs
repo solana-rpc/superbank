@@ -202,10 +202,10 @@ async fn a_request_that_joins_a_cached_build_is_not_shed() {
     drop(holder);
 }
 
-/// Review check: a cached build runs in its own task since #155. It must still read its
-/// request's caller, and a request dropped while its build waits at the cap must leave it.
+/// A cached build runs in its own task. It must still read its request's caller, and a request
+/// dropped while its build waits at the cap must leave it.
 #[tokio::test]
-async fn review_a_dropped_cached_build_leaves_its_callers_cap() {
+async fn a_dropped_cached_build_leaves_its_callers_cap() {
     let mut state = state();
     Arc::get_mut(&mut state)
         .expect("unique state")
