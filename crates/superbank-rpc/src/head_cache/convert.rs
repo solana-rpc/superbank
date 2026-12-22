@@ -210,6 +210,15 @@ fn convert_inner_instructions(
     Ok((true, indexes, program_ids, accounts, data, stack_heights))
 }
 
+/// Agave decodes a protobuf `ui_amount` of 0.0 as `None`, so zero balances return `uiAmount: null`.
+fn ui_amount_from_proto(ui_amount: f64) -> Option<f64> {
+    if (ui_amount - f64::default()).abs() > f64::EPSILON {
+        Some(ui_amount)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn convert_token_balances(
     balances: &[TokenBalance],
@@ -266,7 +275,7 @@ fn convert_token_balances(
                 .try_into()
                 .map_err(|_| ConvertError::OutOfRange("token decimals"))?;
             decimals.push(decimals_u8);
-            ui_amounts.push(Some(ui.ui_amount));
+            ui_amounts.push(ui_amount_from_proto(ui.ui_amount));
             ui_amount_strings.push(ui.ui_amount_string.clone());
         } else {
             amounts.push(String::new());
@@ -684,6 +693,25 @@ mod agave_43_tests {
         for wire in [i32::MIN, -1, 0, 8, i32::MAX] {
             assert_eq!(super::reward_type_to_string(wire), None);
         }
+    }
+
+    #[test]
+    fn zero_token_balance_ui_amount_is_none() {
+        use yellowstone_grpc_proto::prelude::UiTokenAmount;
+        let balance = |amount: &str, ui_amount: f64| TokenBalance {
+            account_index: 1,
+            mint: bs58::encode([3; 32]).into_string(),
+            ui_token_amount: Some(UiTokenAmount {
+                ui_amount,
+                decimals: 6,
+                amount: amount.to_owned(),
+                ui_amount_string: String::new(),
+            }),
+            ..Default::default()
+        };
+        let converted = convert_token_balances(&[balance("0", 0.0), balance("1500000", 1.5)])
+            .expect("convert token balances");
+        assert_eq!(converted.7, vec![None, Some(1.5)]);
     }
 
     #[test]
