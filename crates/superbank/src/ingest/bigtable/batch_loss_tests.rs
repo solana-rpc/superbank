@@ -254,6 +254,12 @@ impl Harness {
         .expect("ingest did not finish")
     }
 
+    async fn fetch_started(&self) {
+        while self.bigtable.fetches.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Which of `slots` reached ClickHouse.
     fn stored(&self, slots: impl IntoIterator<Item = u64>) -> Vec<u64> {
         let inserts = self.inserts.lock().unwrap();
@@ -315,6 +321,17 @@ async fn panicked_fetch_is_fatal_and_names_its_slots() {
 
     let err = format!("{err:#}");
     assert!(err.contains("panicked"), "{err}");
+    assert!(err.contains("slots 105..=109 (5 in batch)"), "{err}");
+}
+
+#[tokio::test]
+async fn panicked_fetch_of_listed_slots_is_fatal() {
+    let harness = Harness::new(100..=114, &[(107, Cell::Panics)]);
+
+    let listed = Some((100..=114).collect());
+    let err = harness.run(100, 114, listed).await.expect_err("batch lost");
+
+    let err = format!("{err:#}");
     assert!(err.contains("slots 105..=109 (5 in batch)"), "{err}");
 }
 
@@ -437,7 +454,7 @@ async fn first_shutdown_signal_drains_in_flight_batches() {
     harness.bigtable.held_slot = Some(100);
 
     let signal = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        harness.fetch_started().await;
         harness.shutdown_tx.send_replace(1);
         harness.bigtable.hold.add_permits(1);
     };
@@ -453,6 +470,8 @@ async fn aborting_fetches_on_the_second_shutdown_signal_is_not_a_failure() {
     harness.bigtable.held_slot = Some(100);
 
     let signals = async {
+        harness.fetch_started().await;
+        // Let discovery finish, so that only the held fetch is left.
         tokio::time::sleep(Duration::from_millis(300)).await;
         harness.shutdown_tx.send_replace(2);
     };
