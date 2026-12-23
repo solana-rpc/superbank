@@ -70,6 +70,7 @@ grpc-slot-notifications: true
 # rpc-timeout-secs: 30
 # rpc-retry-backoff-ms: 500
 # rpc-max-inflight: 64
+# Set to 2 to ingest blocks that contain SIMD-0759 v2 transactions.
 # rpc-max-supported-tx-version: 1
 # rpc-flush-every-slots: 500
 # rpc-progress-every-slots: 100

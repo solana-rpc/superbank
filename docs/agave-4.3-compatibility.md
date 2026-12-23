@@ -1,6 +1,6 @@
 # Agave 4.3 compatibility
 
-The main ingestor and RPC server build on the Agave **4.5.0-rc.1** crates with Rust **1.99.1**. The behavior reference is the tagged [Agave v4.3.0 source](https://github.com/anza-xyz/agave/tree/v4.3.0), not whichever version happens to serve a public endpoint. This is compatibility for Superbank's existing methods, not an implementation of every validator RPC.
+The main ingestor and RPC server build on the Agave **5.0.0-alpha.2** crates from [`apfitzge/agave` at `6f54b247`](https://github.com/apfitzge/agave/tree/6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7) with Rust **1.99.1**. The behavior reference is the tagged [Agave v4.3.0 source](https://github.com/anza-xyz/agave/tree/v4.3.0), not whichever version happens to serve a public endpoint. This is compatibility for Superbank's existing methods, not an implementation of every validator RPC.
 
 For a step-by-step view of one block's banks, commitment and arrival in the head cache, ClickHouse and the disk cache under Alpenglow and Tower BFT, see the [Alpenglow block lifecycle](https://solana-rpc.github.io/superbank/alpenglow.html).
 

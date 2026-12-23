@@ -7,7 +7,7 @@ Fumarole or gRPC, Superbank writes live PoH entries to an `entries` table by
 default. The `solparq` source runs in reverse: it restores `superbank-solparq`
 Parquet archive bundles (local or S3) back into ClickHouse.
 
-The main ingestor and RPC server build on the Agave 4.5.0-rc.1 crates with Rust 1.99.1. See the [4.5](../../docs/agave-4.5-compatibility.md) and [4.4](../../docs/agave-4.4-compatibility.md) compatibility and rollout notes. The standalone Jetstreamer plugin under `ingest/` has a separate build and qualification gate for Alpenglow backfills.
+The main ingestor and RPC server build on the Agave 5.0.0-alpha.2 crates from [`apfitzge/agave` at `6f54b247`](https://github.com/apfitzge/agave/tree/6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7) with Rust 1.99.1. See the [4.5](../../docs/agave-4.5-compatibility.md) and [4.4](../../docs/agave-4.4-compatibility.md) compatibility and rollout notes. The standalone Jetstreamer plugin under `ingest/` has a separate build and qualification gate for Alpenglow backfills.
 
 Agave 4.2 also adds the `DeactivatedStake` reward type and changes confidential-transfer parsed
 JSON from `source`/`destination` keys to `account`; consumers of parsed RPC responses should treat
@@ -16,6 +16,11 @@ that JSON-key correction as a compatibility break.
 ## Prereqs
 
 Apply the updated `blocks_metadata.sql` before upgrading **any** source, including RPC and Bigtable. Reapply it to repair an existing `bank_id` column to `Nullable(UInt64) DEFAULT NULL`; old writers can then omit that column during rollout.
+
+Apply the updated `transactions.sql` before upgrading the ingestor or `superbank-verify`. It adds
+`tx_typed_signature_scheme`, `tx_typed_signature_bump`, `tx_typed_signature_public_key` and
+`tx_typed_signature_bytes`, which hold the original signatures of SIMD-0759 v2 transactions. See the
+[DDL notes](../../ddl/README.md#ddl-layout).
 
 - ClickHouse with the matching schema set under `ddl/`: use `ddl/local/transactions.sql` +
   `ddl/local/blocks_metadata.sql` for single-node development, plus `ddl/local/entries.sql`
@@ -311,7 +316,8 @@ cargo run -p superbank -- --config path/to/superbank.yaml
 - `--rpc-timeout-secs` / `RPC_TIMEOUT_SECS` (default: 30)
 - `--rpc-retry-backoff-ms` / `RPC_RETRY_BACKOFF_MS` (default: 500)
 - `--rpc-max-inflight` / `RPC_MAX_INFLIGHT` (default: 64)
-- `--rpc-max-supported-tx-version` / `RPC_MAX_SUPPORTED_TX_VERSION` (default: 1)
+- `--rpc-max-supported-tx-version` / `RPC_MAX_SUPPORTED_TX_VERSION` (default: 1; rpc and bigtable
+  sources; set to 2 to ingest blocks that contain SIMD-0759 v2 transactions)
 - `--rpc-flush-every-slots` / `RPC_FLUSH_EVERY_SLOTS` (default: 500)
 - `--rpc-progress-every-slots` / `RPC_PROGRESS_EVERY_SLOTS` (default: 100)
 - `--rpc-discovery-chunk-slots` / `RPC_DISCOVERY_CHUNK_SLOTS` (default: 10000)
