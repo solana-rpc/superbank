@@ -117,7 +117,7 @@ impl GetBlockFetchPlan {
             encoding: self.encoding_label(),
             details: match self.transaction_details {
                 TransactionDetails::Full => "full",
-                TransactionDetails::Signatures => "signatures",
+                TransactionDetails::Signatures | TransactionDetails::Ids => "signatures",
                 TransactionDetails::None => "none",
                 TransactionDetails::Accounts => "accounts",
             },
@@ -1418,7 +1418,7 @@ async fn build_block_result_blocking(
             payload.observed_transaction_count().unwrap_or(0),
             pool.parallelism,
         ),
-        TransactionDetails::Signatures | TransactionDetails::None => 1,
+        TransactionDetails::Signatures | TransactionDetails::Ids | TransactionDetails::None => 1,
     };
     while permits.len() < wanted {
         match pool.try_extra() {
@@ -2174,7 +2174,7 @@ pub(crate) async fn handle_get_block(
                 return Ok(json_rpc_internal_error_response(id));
             }
         },
-        TransactionDetails::Signatures => match tokio::try_join!(
+        TransactionDetails::Signatures | TransactionDetails::Ids => match tokio::try_join!(
             state
                 .clickhouse
                 .get_block_metadata_by_slot(slot, fetch_plan.show_rewards),
@@ -3453,14 +3453,16 @@ mod tests {
                     .map(StoredAccountsTransactionRecord::from)
                     .collect(),
             },
-            TransactionDetails::Signatures => StoredBlockPayload::Signatures {
-                metadata: block.metadata,
-                signatures: block
-                    .transactions
-                    .into_iter()
-                    .map(|tx| bs58::encode(tx.signature).into_string())
-                    .collect(),
-            },
+            TransactionDetails::Signatures | TransactionDetails::Ids => {
+                StoredBlockPayload::Signatures {
+                    metadata: block.metadata,
+                    signatures: block
+                        .transactions
+                        .into_iter()
+                        .map(|tx| bs58::encode(tx.signature).into_string())
+                        .collect(),
+                }
+            }
         }
     }
 
@@ -4186,7 +4188,7 @@ mod tests {
                         assert!(body["result"].get("transactions").is_none());
                         assert!(body["result"].get("signatures").is_none());
                     }
-                    TransactionDetails::Signatures => {
+                    TransactionDetails::Signatures | TransactionDetails::Ids => {
                         assert_eq!(body["result"]["signatures"], json!([]))
                     }
                     _ => assert_eq!(body["result"]["transactions"], json!([])),

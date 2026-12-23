@@ -1302,13 +1302,18 @@ fn hydrate_transaction_record_base64_round_trip() {
     let mut meta = solana_transaction_status::TransactionStatusMeta::default();
     let message = match &versioned.message {
         VersionedMessage::Legacy(message) => message,
-        VersionedMessage::V0(_) | VersionedMessage::V1(_) => panic!("expected legacy message"),
+        _ => panic!("expected legacy message"),
     };
     meta.pre_balances = vec![0; message.account_keys.len()];
     meta.post_balances = vec![0; message.account_keys.len()];
 
     let stored = StoredTransactionRecord {
-        signature: *versioned.signatures[0].as_array(),
+        signature: *versioned
+            .signatures
+            .first()
+            .and_then(|sig| sig.as_ed25519())
+            .expect("Ed25519 signature")
+            .as_array(),
         slot: 99,
         slot_idx: 7,
         block_time: Some(123),
@@ -1321,7 +1326,7 @@ fn hydrate_transaction_record_base64_round_trip() {
         tx_signatures: versioned
             .signatures
             .iter()
-            .map(|sig| *sig.as_array())
+            .map(|sig| *sig.as_ed25519().expect("Ed25519 signature").as_array())
             .collect(),
         tx_num_required_signatures: message.header.num_required_signatures,
         tx_num_readonly_signed_accounts: message.header.num_readonly_signed_accounts,
@@ -7432,7 +7437,9 @@ fn hydrate_block_record_accounts_encodes_account_list() {
         EncodedTransaction::Accounts(accounts) => {
             assert_eq!(
                 accounts.signatures,
-                vec![bs58::encode([6u8; 64]).into_string()]
+                vec![solana_transaction_status::UiSignature::Legacy(
+                    bs58::encode([6u8; 64]).into_string()
+                )]
             );
             assert_eq!(accounts.account_keys.len(), 2);
             assert!(accounts.account_keys[0].signer);

@@ -102,7 +102,7 @@ mod tests {
 
     fn tx_with_signatures(signatures: Vec<Signature>) -> VersionedTransaction {
         VersionedTransaction {
-            signatures,
+            signatures: signatures.into(),
             message: VersionedMessage::Legacy(Message::default()),
         }
     }

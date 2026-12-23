@@ -51,7 +51,7 @@ impl BlockResponseCacheKey {
         };
         let transaction_details = match transaction_details {
             TransactionDetails::Full => 0,
-            TransactionDetails::Signatures => 1,
+            TransactionDetails::Signatures | TransactionDetails::Ids => 1,
             TransactionDetails::None => 2,
             TransactionDetails::Accounts => 3,
         };

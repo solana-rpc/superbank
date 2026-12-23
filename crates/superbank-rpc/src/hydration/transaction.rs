@@ -174,7 +174,7 @@ pub(crate) fn build_versioned_transaction(
     };
 
     Ok(VersionedTransaction {
-        signatures,
+        signatures: signatures.into(),
         message,
     })
 }
@@ -258,7 +258,7 @@ pub(crate) fn build_accounts_versioned_transaction(
     };
 
     Ok(VersionedTransaction {
-        signatures,
+        signatures: signatures.into(),
         message,
     })
 }

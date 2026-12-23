@@ -180,6 +180,7 @@ pub(crate) fn build_transaction_status_meta(
     };
 
     Ok(Some(TransactionStatusMeta {
+        loaded_accounts_data_size: None,
         status,
         fee: record.meta_fee,
         pre_balances: record.meta_pre_balances.clone(),
@@ -311,6 +312,7 @@ pub(crate) fn build_transaction_status_meta_for_accounts(
     };
 
     Ok(Some(TransactionStatusMeta {
+        loaded_accounts_data_size: None,
         status,
         fee: record.meta_fee,
         pre_balances: record.meta_pre_balances.clone(),

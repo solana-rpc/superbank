@@ -37,7 +37,7 @@ pub(crate) fn hydrate_block_payload(
         TransactionDetails::None => {
             encode_metadata_only_block(payload.into_metadata(), show_rewards)
         }
-        TransactionDetails::Signatures => {
+        TransactionDetails::Signatures | TransactionDetails::Ids => {
             let (metadata, signatures) = payload.into_signatures()?;
             encode_block_signatures(metadata, signatures, show_rewards)
         }
@@ -541,6 +541,7 @@ fn block_template(metadata: BlockMetadataRecord, rewards: Option<Vec<Reward>>) -
     };
 
     UiConfirmedBlock {
+        transaction_ids: None,
         previous_blockhash: Hash::from(metadata.parent_blockhash).to_string(),
         blockhash: Hash::from(metadata.blockhash).to_string(),
         parent_slot: metadata.parent_slot,

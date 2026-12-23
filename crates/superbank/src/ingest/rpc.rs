@@ -21,7 +21,10 @@ use solana_rpc_client_api::client_error::{
 };
 use solana_rpc_client_api::request::RpcError;
 use solana_rpc_client_types::config::RpcBlockConfig;
-use solana_transaction::versioned::{TransactionVersion, VersionedTransaction};
+use solana_transaction::{
+    txid::index_key,
+    versioned::{TransactionVersion, VersionedTransaction},
+};
 use solana_transaction_status::{
     ConfirmedBlock, InnerInstruction, InnerInstructions, TransactionStatusMeta,
     TransactionWithStatusMeta,
@@ -1063,19 +1066,14 @@ fn map_rpc_transaction(
     tx: &EncodedTransactionWithStatusMeta,
 ) -> Result<TransactionRow> {
     let decoded = tx.transaction.decode().context("decode transaction")?;
-    let signature = decoded
-        .signatures
+    let tx_signatures = stored_signature_keys(&decoded)?;
+    let signature = *tx_signatures
         .first()
         .context("missing transaction signature")?;
 
     let message_hash = compute_message_hash_versioned(&decoded.message)?;
     let header = decoded.message.header();
 
-    let tx_signatures = decoded
-        .signatures
-        .iter()
-        .map(|sig| Array(*sig.as_array()))
-        .collect();
     let tx_account_keys = decoded
         .message
         .static_account_keys()
@@ -1108,6 +1106,7 @@ fn map_rpc_transaction(
         VersionedMessage::Legacy(_) => None,
         VersionedMessage::V0(_) => Some(0),
         VersionedMessage::V1(_) => Some(1),
+        VersionedMessage::V2(_) => Some(2),
     };
     let (
         tx_config_priority_fee,
@@ -1115,7 +1114,7 @@ fn map_rpc_transaction(
         tx_config_loaded_accounts_data_size_limit,
         tx_config_heap_size,
     ) = match &decoded.message {
-        VersionedMessage::V1(message) => (
+        VersionedMessage::V1(message) | VersionedMessage::V2(message) => (
             message.config.priority_fee,
             message.config.compute_unit_limit,
             message.config.loaded_accounts_data_size_limit,
@@ -1127,7 +1126,7 @@ fn map_rpc_transaction(
     let meta_fields = map_rpc_meta_fields(tx.meta.as_ref())?;
 
     Ok(TransactionRow {
-        signature: Array(*signature.as_array()),
+        signature,
         slot,
         slot_idx,
         block_time,
@@ -1305,19 +1304,14 @@ fn map_versioned_transaction_with_meta(
     meta: Option<&TransactionStatusMeta>,
     max_supported_tx_version: u8,
 ) -> Result<TransactionRow> {
-    let signature = tx
-        .signatures
+    let tx_signatures = stored_signature_keys(tx)?;
+    let signature = *tx_signatures
         .first()
         .context("missing transaction signature")?;
 
     let message_hash = compute_message_hash_versioned(&tx.message)?;
     let header = tx.message.header();
 
-    let tx_signatures = tx
-        .signatures
-        .iter()
-        .map(|sig| Array(*sig.as_array()))
-        .collect();
     let tx_account_keys = tx
         .message
         .static_account_keys()
@@ -1363,7 +1357,7 @@ fn map_versioned_transaction_with_meta(
         tx_config_loaded_accounts_data_size_limit,
         tx_config_heap_size,
     ) = match &tx.message {
-        VersionedMessage::V1(message) => (
+        VersionedMessage::V1(message) | VersionedMessage::V2(message) => (
             message.config.priority_fee,
             message.config.compute_unit_limit,
             message.config.loaded_accounts_data_size_limit,
@@ -1375,7 +1369,7 @@ fn map_versioned_transaction_with_meta(
     let meta_fields = map_native_meta_fields(meta)?;
 
     Ok(TransactionRow {
-        signature: Array(*signature.as_array()),
+        signature,
         slot,
         slot_idx,
         block_time,
@@ -2278,6 +2272,27 @@ fn convert_rpc_block_rewards(rewards: Option<&Vec<UiReward>>) -> Result<RpcBlock
     ))
 }
 
+/// The key stored for each signature of `tx`.
+///
+/// A v2 transaction (SIMD-0759) is keyed by its transaction ID, whatever its signature schemes:
+/// every entry is the index key of the ID (the ID followed by 32 `0xff` bytes), as in Agave.
+/// Earlier versions only carry Ed25519 signatures, which are stored as they are.
+fn stored_signature_keys(tx: &VersionedTransaction) -> Result<Vec<Array<u8, 64>>> {
+    if matches!(tx.message, VersionedMessage::V2(_)) {
+        let key = Array(*index_key(&tx.txid()).as_array());
+        return Ok(vec![key; tx.signatures.len()]);
+    }
+    tx.signatures
+        .iter()
+        .map(|signature| {
+            let signature = signature
+                .as_ed25519()
+                .context("non-Ed25519 signature on a pre-v2 transaction")?;
+            Ok(Array(*signature.as_array()))
+        })
+        .collect()
+}
+
 fn is_simple_vote_transaction(tx: &VersionedTransaction) -> Result<bool> {
     let is_legacy_message = matches!(tx.message, VersionedMessage::Legacy(_));
     if !is_legacy_message {
@@ -2334,6 +2349,9 @@ mod tests {
     };
     use solana_transaction_status_client_types::{EncodedTransaction, TransactionBinaryEncoding};
 
+    /// Protocol limit for a v1 transaction (SIMD-0385); the SDK constant is deprecated.
+    const MAX_V1_TRANSACTION_SIZE: usize = 4096;
+
     fn build_test_transaction() -> VersionedTransaction {
         let payer = Address::from([1u8; 32]);
         let program = Address::from([2u8; 32]);
@@ -2353,14 +2371,14 @@ mod tests {
             instructions: vec![instruction],
         };
         VersionedTransaction {
-            signatures: vec![Default::default()],
+            signatures: vec![Default::default()].into(),
             message: VersionedMessage::Legacy(message),
         }
     }
 
     fn build_test_v1_transaction(config: TransactionConfig) -> VersionedTransaction {
         VersionedTransaction {
-            signatures: vec![Default::default()],
+            signatures: vec![Default::default()].into(),
             message: VersionedMessage::V1(V1Message {
                 header: MessageHeader {
                     num_required_signatures: 1,
@@ -2621,6 +2639,7 @@ mod tests {
             TransactionBinaryEncoding::Base64,
         );
         let tx_with_meta = EncodedTransactionWithStatusMeta {
+            transaction_id: None,
             transaction: encoded,
             meta: None,
             version: None,
@@ -2654,6 +2673,7 @@ mod tests {
             tx_bytes
         );
         let tx_with_meta = EncodedTransactionWithStatusMeta {
+            transaction_id: None,
             transaction: EncodedTransaction::Binary(
                 BASE64_STANDARD.encode(&tx_bytes),
                 TransactionBinaryEncoding::Base64,
@@ -2721,7 +2741,8 @@ mod tests {
             let wire = generated::Transaction::from(tx.clone()).encode_to_vec();
             let decoded: VersionedTransaction = generated::Transaction::decode(wire.as_slice())
                 .unwrap()
-                .into();
+                .try_into()
+                .unwrap();
             assert_eq!(
                 wincode::serialize(&decoded).unwrap(),
                 wincode::serialize(&tx).unwrap()
@@ -2751,14 +2772,14 @@ mod tests {
 
         let mut tx = build_test_v1_transaction(TransactionConfig::empty());
         let overhead = wincode::serialize(&tx).unwrap().len() - 3;
-        let data = vec![42; solana_message::v1::MAX_TRANSACTION_SIZE - overhead];
+        let data = vec![42; MAX_V1_TRANSACTION_SIZE - overhead];
         let VersionedMessage::V1(message) = &mut tx.message else {
             unreachable!()
         };
         message.instructions[0].data = data.clone();
         tx.sanitize().unwrap();
         let signed_bytes = wincode::serialize(&tx).unwrap();
-        assert_eq!(signed_bytes.len(), solana_message::v1::MAX_TRANSACTION_SIZE);
+        assert_eq!(signed_bytes.len(), MAX_V1_TRANSACTION_SIZE);
         let heights = vec![
             Some(2),
             Some(3),
@@ -2805,7 +2826,8 @@ mod tests {
         let bytes = generated::Transaction::from(tx).encode_to_vec();
         let decoded: VersionedTransaction = generated::Transaction::decode(bytes.as_slice())
             .unwrap()
-            .into();
+            .try_into()
+            .unwrap();
         assert_eq!(wincode::serialize(&decoded).unwrap(), signed_bytes);
         let meta_bytes = generated::TransactionStatusMeta::from(meta).encode_to_vec();
         let decoded_meta: TransactionStatusMeta =
@@ -2841,6 +2863,78 @@ mod tests {
             err.to_string()
                 .contains("unsupported transaction version 1")
         );
+    }
+
+    #[test]
+    fn v2_transactions_are_keyed_by_transaction_id() {
+        use solana_transaction_status::VersionedTransactionWithStatusMeta;
+        use solana_typed_signature::{
+            ML_DSA_44_PUBLIC_KEY_BYTES, ML_DSA_44_SIGNATURE_BYTES, SignatureScheme,
+        };
+
+        let config = TransactionConfig {
+            compute_unit_limit: Some(1_000),
+            ..TransactionConfig::empty()
+        };
+        let VersionedMessage::V1(message) = build_test_v1_transaction(config).message else {
+            unreachable!()
+        };
+        let ed25519_only = VersionedTransaction {
+            signatures: vec![solana_signature::Signature::from([5; 64])].into(),
+            message: VersionedMessage::V2(message.clone()),
+        };
+        let mut mixed_message = message;
+        mixed_message.header.num_required_signatures = 2;
+        mixed_message.header.num_readonly_signed_accounts = 1;
+        mixed_message.account_keys.insert(1, Address::from([3; 32]));
+        mixed_message.instructions[0].program_id_index = 2;
+        let mut mixed = VersionedTransaction {
+            signatures: vec![solana_signature::Signature::from([5; 64])].into(),
+            message: VersionedMessage::V2(mixed_message),
+        };
+        mixed
+            .signatures
+            .push_parts(
+                SignatureScheme::MlDsa44,
+                255,
+                &[6; ML_DSA_44_PUBLIC_KEY_BYTES],
+                &[7; ML_DSA_44_SIGNATURE_BYTES],
+            )
+            .unwrap();
+
+        for tx in [ed25519_only, mixed] {
+            let encoded = TransactionWithStatusMeta::Complete(VersionedTransactionWithStatusMeta {
+                transaction: tx.clone(),
+                meta: TransactionStatusMeta::default(),
+            })
+            .encode(UiTransactionEncoding::Base64, Some(2), true)
+            .unwrap();
+            let rpc = map_rpc_transaction(42, None, 0, &encoded).unwrap();
+            let bigtable = map_versioned_transaction_with_meta(42, None, 0, &tx, None, 2).unwrap();
+            for row in [rpc, bigtable] {
+                // The transaction ID is the message hash; the key pads it with 0xff.
+                assert_eq!(row.signature.0[..32], row.message_hash.0);
+                assert_eq!(row.signature.0[32..], [0xff; 32]);
+                assert_eq!(row.tx_signatures.len(), tx.signatures.len());
+                assert!(row.tx_signatures.iter().all(|key| key.0 == row.signature.0));
+                assert_eq!(row.tx_version, Some(2));
+                assert_eq!(row.tx_config_compute_unit_limit, Some(1_000));
+            }
+        }
+    }
+
+    #[test]
+    fn pre_v2_transactions_keep_their_ed25519_signature() {
+        for mut tx in [
+            build_test_transaction(),
+            build_test_v1_transaction(TransactionConfig::empty()),
+        ] {
+            tx.signatures = vec![solana_signature::Signature::from([5; 64])].into();
+            let row = map_versioned_transaction_with_meta(42, None, 0, &tx, None, 1).unwrap();
+            assert_eq!(row.signature.0, [5; 64]);
+            assert_eq!(row.tx_signatures.len(), 1);
+            assert_eq!(row.tx_signatures[0].0, [5; 64]);
+        }
     }
 
     #[tokio::test]
