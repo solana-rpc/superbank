@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use solana_transaction_status::UiTransactionEncoding;
+use solana_transaction_status::{TransactionDetails, UiTransactionEncoding};
 
 /// Agave validates this combination before looking up any block or transaction.
 pub(crate) fn validate_transaction_encoding(
@@ -13,6 +13,17 @@ pub(crate) fn validate_transaction_encoding(
     ) && max_version.is_some_and(|version| version >= 1)
     {
         return Err("base58 encoding is not supported with maxSupportedTransactionVersion >= 1");
+    }
+    Ok(())
+}
+
+/// `ids` returns transaction IDs, which are not implemented, so it is rejected instead of being
+/// answered with another response.
+pub(crate) fn validate_transaction_details(
+    details: Option<TransactionDetails>,
+) -> Result<(), &'static str> {
+    if details == Some(TransactionDetails::Ids) {
+        return Err("Invalid params: transactionDetails 'ids' is not supported");
     }
     Ok(())
 }

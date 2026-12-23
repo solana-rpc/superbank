@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use blake3::Hasher;
 use serde_big_array::Array;
+use serde_bytes::ByteBuf;
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel as SolanaCommitmentLevel};
 use solana_message::VersionedMessage;
 use solana_rpc_client::nonblocking::rpc_client::RpcClient;
@@ -1067,6 +1068,7 @@ fn map_rpc_transaction(
 ) -> Result<TransactionRow> {
     let decoded = tx.transaction.decode().context("decode transaction")?;
     let tx_signatures = stored_signature_keys(&decoded)?;
+    let typed_signatures = original_typed_signatures(&decoded);
     let signature = *tx_signatures
         .first()
         .context("missing transaction signature")?;
@@ -1138,6 +1140,10 @@ fn map_rpc_transaction(
         tx_config_loaded_accounts_data_size_limit,
         tx_config_heap_size,
         tx_signatures,
+        tx_typed_signature_scheme: typed_signatures.scheme,
+        tx_typed_signature_bump: typed_signatures.bump,
+        tx_typed_signature_public_key: typed_signatures.public_key,
+        tx_typed_signature_bytes: typed_signatures.bytes,
         tx_num_required_signatures: header.num_required_signatures,
         tx_num_readonly_signed_accounts: header.num_readonly_signed_accounts,
         tx_num_readonly_unsigned_accounts: header.num_readonly_unsigned_accounts,
@@ -1305,6 +1311,7 @@ fn map_versioned_transaction_with_meta(
     max_supported_tx_version: u8,
 ) -> Result<TransactionRow> {
     let tx_signatures = stored_signature_keys(tx)?;
+    let typed_signatures = original_typed_signatures(tx);
     let signature = *tx_signatures
         .first()
         .context("missing transaction signature")?;
@@ -1381,6 +1388,10 @@ fn map_versioned_transaction_with_meta(
         tx_config_loaded_accounts_data_size_limit,
         tx_config_heap_size,
         tx_signatures,
+        tx_typed_signature_scheme: typed_signatures.scheme,
+        tx_typed_signature_bump: typed_signatures.bump,
+        tx_typed_signature_public_key: typed_signatures.public_key,
+        tx_typed_signature_bytes: typed_signatures.bytes,
         tx_num_required_signatures: header.num_required_signatures,
         tx_num_readonly_signed_accounts: header.num_readonly_signed_accounts,
         tx_num_readonly_unsigned_accounts: header.num_readonly_unsigned_accounts,
@@ -2293,6 +2304,36 @@ fn stored_signature_keys(tx: &VersionedTransaction) -> Result<Vec<Array<u8, 64>>
         .collect()
 }
 
+/// The original signatures of a v2 transaction as parallel columns, in transaction order.
+#[derive(Default)]
+struct TypedSignatureColumns {
+    scheme: Vec<u8>,
+    bump: Vec<u8>,
+    public_key: Vec<ByteBuf>,
+    bytes: Vec<ByteBuf>,
+}
+
+/// The signatures of `tx` as signed, for a v2 transaction.
+///
+/// `tx_signatures` holds the index key of a v2 transaction, but the entry hash commits to the
+/// original signature bytes. As on the wire, an Ed25519 signature has bump 0 and an empty public
+/// key; its public key is the signer's account key. Earlier versions return empty columns, because
+/// their `tx_signatures` are already the originals.
+fn original_typed_signatures(tx: &VersionedTransaction) -> TypedSignatureColumns {
+    let mut columns = TypedSignatureColumns::default();
+    if matches!(tx.message, VersionedMessage::V2(_)) {
+        for signature in &tx.signatures {
+            columns.scheme.push(signature.scheme() as u8);
+            columns.bump.push(signature.bump());
+            columns
+                .public_key
+                .push(ByteBuf::from(signature.public_key()));
+            columns.bytes.push(ByteBuf::from(signature.signature()));
+        }
+    }
+    columns
+}
+
 fn is_simple_vote_transaction(tx: &VersionedTransaction) -> Result<bool> {
     let is_legacy_message = matches!(tx.message, VersionedMessage::Legacy(_));
     if !is_legacy_message {
@@ -2919,6 +2960,15 @@ mod tests {
                 assert!(row.tx_signatures.iter().all(|key| key.0 == row.signature.0));
                 assert_eq!(row.tx_version, Some(2));
                 assert_eq!(row.tx_config_compute_unit_limit, Some(1_000));
+
+                // The originals are kept beside the key, in transaction order.
+                let count = tx.signatures.len();
+                assert_eq!(row.tx_typed_signature_scheme, [0, 1][..count]);
+                assert_eq!(row.tx_typed_signature_bump, [0, 255][..count]);
+                let public_keys = [vec![], vec![6; ML_DSA_44_PUBLIC_KEY_BYTES]];
+                assert_eq!(row.tx_typed_signature_public_key, public_keys[..count]);
+                let signatures = [vec![5; 64], vec![7; ML_DSA_44_SIGNATURE_BYTES]];
+                assert_eq!(row.tx_typed_signature_bytes, signatures[..count]);
             }
         }
     }
@@ -2934,6 +2984,10 @@ mod tests {
             assert_eq!(row.signature.0, [5; 64]);
             assert_eq!(row.tx_signatures.len(), 1);
             assert_eq!(row.tx_signatures[0].0, [5; 64]);
+            assert!(row.tx_typed_signature_scheme.is_empty());
+            assert!(row.tx_typed_signature_bump.is_empty());
+            assert!(row.tx_typed_signature_public_key.is_empty());
+            assert!(row.tx_typed_signature_bytes.is_empty());
         }
     }
 

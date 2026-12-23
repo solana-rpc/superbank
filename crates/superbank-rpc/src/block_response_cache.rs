@@ -51,9 +51,10 @@ impl BlockResponseCacheKey {
         };
         let transaction_details = match transaction_details {
             TransactionDetails::Full => 0,
-            TransactionDetails::Signatures | TransactionDetails::Ids => 1,
+            TransactionDetails::Signatures => 1,
             TransactionDetails::None => 2,
             TransactionDetails::Accounts => 3,
+            TransactionDetails::Ids => 4,
         };
         Self {
             slot,
@@ -305,6 +306,42 @@ mod tests {
             show_rewards: false,
             max_supported_transaction_version: Some(0),
             footer: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn ids_and_signatures_cache_separate_responses() {
+        let key_for = |d| {
+            BlockResponseCacheKey::new(
+                1704460,
+                solana_commitment_config::CommitmentLevel::Finalized,
+                UiTransactionEncoding::Json,
+                d,
+                false,
+                Some(2),
+                false,
+            )
+        };
+        for (one, two) in [
+            (TransactionDetails::Signatures, TransactionDetails::Ids),
+            (TransactionDetails::Ids, TransactionDetails::Signatures),
+        ] {
+            let cache = BlockResponseCache::new(1024);
+            let (_, first) = cache
+                .get_or_try_insert_with(key_for(one), |_| async {
+                    Ok::<_, ()>(Bytes::from_static(b"first"))
+                })
+                .await
+                .unwrap();
+            let (bytes, second) = cache
+                .get_or_try_insert_with(key_for(two), |_| async {
+                    Ok::<_, ()>(Bytes::from_static(b"second"))
+                })
+                .await
+                .unwrap();
+
+            assert!(first && second);
+            assert_eq!(bytes, Bytes::from_static(b"second"));
         }
     }
 

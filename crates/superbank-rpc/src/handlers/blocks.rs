@@ -1921,6 +1921,7 @@ fn parse_block_config(mut value: Value) -> Result<(RpcBlockConfig, bool), String
         config.encoding.unwrap_or(UiTransactionEncoding::Json),
         config.max_supported_transaction_version,
     )?;
+    super::encoding::validate_transaction_details(config.transaction_details)?;
     Ok((config, footer))
 }
 

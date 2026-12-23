@@ -16,11 +16,16 @@ crate.
 |---|---|---|
 | `blocks_metadata` | blockhash / parent linkage, entry & tx counts | always |
 | `entries` | per-entry `num_hashes`, hash, tx index ranges | both modes |
-| `transactions` (`tx_signatures`) | entry mixin (merkle root of signatures) | full mode only |
+| `transactions` (`tx_signatures`, `tx_typed_signature_bytes`) | entry mixin (merkle root of the original signatures) | full mode only |
 
 Entries are populated by the **Fumarole**, **Yellowstone gRPC**, and
 **Jetstreamer** ingest paths. Ranges ingested via JSON-RPC or Bigtable have no
 `entries` rows: those slots are reported as `unverifiable`, not failures.
+
+The mixin of a v2 (SIMD-0759) transaction uses `tx_typed_signature_bytes`, because its
+`tx_signatures` hold the padded transaction ID. Apply the current `transactions.sql` before you run
+this version. A v2 row stored before that migration has no original signatures: its entry is
+reported as `missing_transactions` (unverifiable) until the slot is ingested again.
 
 ## Usage
 

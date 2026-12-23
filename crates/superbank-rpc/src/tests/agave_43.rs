@@ -55,6 +55,28 @@ async fn encoding_version_is_rejected_before_every_block_projection() {
 }
 
 #[tokio::test]
+async fn block_transaction_ids_are_rejected_before_lookup() {
+    for encoding in ["json", "base64"] {
+        let response = handle_get_block(
+            test_state(),
+            json!(1),
+            Some(vec![
+                json!(42),
+                json!({"encoding": encoding, "maxSupportedTransactionVersion": 2,
+                "transactionDetails": "ids"}),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_invalid_params(
+            response,
+            "Invalid params: transactionDetails 'ids' is not supported",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn custom_address_method_rejects_version_encoding_before_lookup() {
     for details in ["signatures", "full"] {
         let response = handle_get_transactions_for_address(

@@ -20,6 +20,7 @@ rayon = "1.10"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 serde.workspace = true
 serde-big-array = "0.5"
+serde_bytes = "0.11"
 serde_json.workspace = true
 serde_yaml = "0.9"
 sha2 = "0.10"
@@ -35,4 +36,5 @@ solana-merkle-tree = { git = "https://github.com/apfitzge/agave", rev = "6f54b24
 solana-message = "6.0.0"
 solana-signature = "3.4.0"
 solana-transaction = { version = "6.0.0", features = ["serde"] }
+solana-typed-signature = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
 tempfile = "3"

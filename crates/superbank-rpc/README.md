@@ -33,6 +33,7 @@ Notes:
   inconsistent source data returns internal error (`-32603`) without populating the serialized
   response cache. A subsequent request can succeed once storage is repaired. Metadata-only
   (`transactionDetails: "none"`) requests and valid empty blocks remain supported.
+- `getBlock` rejects `transactionDetails: "ids"` with `-32602`; transaction IDs are not implemented.
 - JSON-RPC batch envelopes are supported. Batch execution is bounded by
   `RPC_MAX_BATCH_SIZE` and `RPC_BATCH_CONCURRENCY_LIMIT`.
 - Requests without an `id` are normalized to `id: null` and still return

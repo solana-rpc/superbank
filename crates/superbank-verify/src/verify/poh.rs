@@ -12,7 +12,6 @@
 use sha2::{Digest, Sha256};
 
 pub(crate) type Hash32 = [u8; 32];
-pub(crate) type Signature64 = [u8; 64];
 
 const MERKLE_LEAF_PREFIX: &[u8] = &[0x00];
 const MERKLE_INTERMEDIATE_PREFIX: &[u8] = &[0x01];
@@ -53,12 +52,13 @@ pub(crate) fn next_hash(start: &Hash32, num_hashes: u64, mixin: Option<&Hash32>)
 }
 
 /// Merkle root over all transaction signatures of an entry, matching Agave
-/// `hash_transactions`: leaves are the 64-byte signatures flat-mapped across
-/// the entry's transactions in order; leaf nodes are hashed with a `0x00`
+/// `hash_transactions`: leaves are the original signature bytes (64 for
+/// Ed25519, 2420 for ML-DSA-44; never the scheme, bump, or public key)
+/// flat-mapped across the entry's transactions in order; leaf nodes are hashed with a `0x00`
 /// prefix, intermediate nodes with `0x01`, and an odd node at any level is
 /// paired with itself. An empty signature list yields the all-zero hash
 /// (`Hash::default()` in Agave).
-pub(crate) fn signature_merkle_root(signatures: &[Signature64]) -> Hash32 {
+pub(crate) fn signature_merkle_root<S: AsRef<[u8]>>(signatures: &[S]) -> Hash32 {
     if signatures.is_empty() {
         return [0u8; 32];
     }
@@ -68,7 +68,7 @@ pub(crate) fn signature_merkle_root(signatures: &[Signature64]) -> Hash32 {
         .map(|signature| {
             let mut hasher = Sha256::new();
             hasher.update(MERKLE_LEAF_PREFIX);
-            hasher.update(signature);
+            hasher.update(signature.as_ref());
             hasher.finalize().into()
         })
         .collect();
@@ -156,6 +156,28 @@ mod tests {
     }
 
     #[test]
+    fn merkle_root_matches_agave_for_typed_signatures() {
+        use solana_typed_signature::{
+            ML_DSA_44_PUBLIC_KEY_BYTES, ML_DSA_44_SIGNATURE_BYTES, SignatureScheme,
+        };
+
+        let (raw, signature) = deterministic_signature(11);
+        let ml_dsa = [7; ML_DSA_44_SIGNATURE_BYTES];
+        let mut mixed = tx_with_signatures(vec![signature]);
+        mixed
+            .signatures
+            .push_parts(
+                SignatureScheme::MlDsa44,
+                255,
+                &[6; ML_DSA_44_PUBLIC_KEY_BYTES],
+                &ml_dsa,
+            )
+            .unwrap();
+        let ours = signature_merkle_root(&[&raw[..], &ml_dsa[..]]);
+        assert_eq!(ours, hash_transactions(&[mixed]).to_bytes());
+    }
+
+    #[test]
     fn next_hash_matches_agave_for_ticks() {
         let start = Hash::new_unique();
         for num_hashes in [0u64, 1, 2, 3, 100] {
@@ -198,7 +220,7 @@ mod tests {
         let computed_record = next_hash(&tick.hash.to_bytes(), 5, Some(&mixin));
         assert_eq!(computed_record, record.hash.to_bytes());
 
-        let mixin_multi = signature_merkle_root(&[sig_b.into(), sig_a.into()]);
+        let mixin_multi = signature_merkle_root(&[sig_b, sig_a]);
         let computed_multi = next_hash(&record.hash.to_bytes(), 4, Some(&mixin_multi));
         assert_eq!(computed_multi, multi.hash.to_bytes());
     }
