@@ -2433,3 +2433,77 @@ fn retired_banks_are_freed_after_the_hold() {
     let (cache, session, record) = unpublished_bank();
     assert_bank_freed_after_release(&cache, &record, || cache.end_bank_session(session));
 }
+
+#[cfg(feature = "recent-prioritization-fees")]
+#[test]
+fn fee_cache_rejects_unsealed_replacement_and_disconnected_banks() {
+    use yellowstone_grpc_proto::prelude::{
+        SlotStatus, SubscribeUpdate, SubscribeUpdateSlot, TransactionConfig,
+        subscribe_update::UpdateOneof,
+    };
+    let cache = HeadCache::new(32, 64).with_fees(true);
+    let session = cache.start_bank_session(CommitmentLevel::Processed);
+    cache.identify_fee_stream(
+        session,
+        &SubscribeUpdate {
+            update_oneof: Some(UpdateOneof::Slot(SubscribeUpdateSlot {
+                slot: 10,
+                bank_id: Some(1),
+                status: SlotStatus::SlotCreatedBank as i32,
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    );
+    let stage = |slot, bank, marker, parent_hash| {
+        let mut meta = metadata(slot, marker);
+        meta.parent_blockhash = [parent_hash; 32];
+        cache.stage_bank_metadata(session, bank, meta);
+        stage_entry(&cache, session, slot, bank, 1);
+    };
+    let seal = |slot, bank, marker, fee| {
+        let mut tx = transaction(marker);
+        tx.meta.as_mut().unwrap().fee = 5000;
+        tx.transaction
+            .as_mut()
+            .unwrap()
+            .message
+            .as_mut()
+            .unwrap()
+            .config = Some(TransactionConfig {
+            priority_fee: Some(fee),
+            compute_unit_limit: Some(1_000_000),
+            ..Default::default()
+        });
+        cache.freeze_bank(session, slot, bank, [marker; 32], vec![tx]);
+    };
+    let confirm = |slot, bank| {
+        cache.commit_bank(
+            session,
+            slot,
+            bank,
+            CommitmentLevel::Confirmed,
+            Some(slot - 1),
+        )
+    };
+    stage(10, 1, 10, 9);
+    seal(10, 1, 10, 10);
+    confirm(10, 1);
+    stage(11, 2, 11, 10);
+    confirm(11, 2);
+    cache.freeze_bank(session, 11, 2, [11; 32], vec![]);
+    assert!(cache.recent_fees(&[], 0).is_none());
+    seal(11, 2, 11, 20);
+    confirm(11, 2);
+    assert_eq!(cache.recent_fees(&[], 0).unwrap().len(), 2);
+    confirm(11, 3);
+    assert!(cache.recent_fees(&[], 0).is_none());
+    stage(11, 3, 12, 10);
+    seal(11, 3, 12, 30);
+    // The head accepts a single confirmed identity per slot in a session.
+    assert!(cache.recent_fees(&[], 0).is_none());
+    cache.discard_bank(session, 11, 3);
+    assert!(cache.recent_fees(&[], 0).is_none());
+    cache.end_bank_session(session);
+    assert!(cache.recent_fees(&[], 0).is_none());
+}

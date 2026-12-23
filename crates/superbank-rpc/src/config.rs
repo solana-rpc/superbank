@@ -799,6 +799,15 @@ pub struct RpcConfig {
     )]
     pub(crate) clickhouse_gsfa_hot_local_table: String,
 
+    #[cfg(feature = "recent-prioritization-fees")]
+    /// Serve the recent prioritization fee POC from identified live banks.
+    #[arg(
+        long,
+        env = "RECENT_PRIORITIZATION_FEES_ENABLED",
+        default_value_t = false
+    )]
+    pub(crate) recent_prioritization_fees_enabled: bool,
+
     // --- Optional gRPC head cache (Yellowstone DragonsMouth) ---
     #[cfg(feature = "grpc-head-cache")]
     /// Enable an in-memory head cache fed by a Yellowstone DragonsMouth gRPC stream.
