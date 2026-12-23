@@ -469,6 +469,15 @@ async fn connect_and_subscribe(
         .await
         .map_err(|e| format!("subscribe_block error: {e}"))?;
     cache.mark_subscribed(session, reconnect);
+    #[cfg(feature = "recent-prioritization-fees")]
+    let source = {
+        let cache = cache.clone();
+        source.inspect(move |event| {
+            if let Ok(update) = event {
+                cache.identify_fee_stream(session, update);
+            }
+        })
+    };
     let source = source
         .scan(super::protocol::Protocol::default(), |protocol, event| {
             futures_util::future::ready(Some(protocol.adapt(event)))
@@ -547,7 +556,7 @@ async fn record_upstream_node(client: &mut GeyserGrpcClient) {
     }
 }
 
-struct CoverageSession {
+pub(crate) struct CoverageSession {
     cache: Arc<HeadCache>,
     id: u64,
 }
@@ -585,7 +594,7 @@ fn observe_bank_metadata(cache: &HeadCache, session: u64, update: &SubscribeUpda
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -690,6 +699,89 @@ mod tests {
             },
         );
         events
+    }
+
+    #[cfg(feature = "recent-prioritization-fees")]
+    fn fee_events(charged_fee: u64) -> Vec<SubscribeUpdate> {
+        use yellowstone_grpc_proto::prelude::{
+            SubscribeUpdateTransaction, TransactionConfig, subscribe_update::UpdateOneof,
+        };
+        let mut tx = crate::head_cache::banks::tests::transaction(17);
+        tx.meta.as_mut().unwrap().fee = charged_fee;
+        let message = tx.transaction.as_mut().unwrap().message.as_mut().unwrap();
+        message.config = Some(TransactionConfig {
+            priority_fee: Some(10),
+            compute_unit_limit: Some(100_000),
+            ..Default::default()
+        });
+        let mut events = coverage_events(12, 10);
+        for event in &mut events {
+            match event.update_oneof.as_mut() {
+                Some(UpdateOneof::Entry(entry)) => entry.executed_transaction_count = 1,
+                Some(UpdateOneof::BlockMeta(meta)) => meta.executed_transaction_count = 1,
+                _ => {}
+            }
+        }
+        events.insert(
+            1,
+            SubscribeUpdate {
+                filters: vec![TRANSACTIONS_FILTER_NAME.to_owned()],
+                update_oneof: Some(UpdateOneof::Transaction(SubscribeUpdateTransaction {
+                    slot: 12,
+                    bank_id: 12,
+                    transaction: Some(tx),
+                })),
+                ..Default::default()
+            },
+        );
+        events
+    }
+
+    #[cfg(feature = "recent-prioritization-fees")]
+    pub(crate) async fn replay_fee_fixture(
+        cache: &Arc<HeadCache>,
+        charged_fee: u64,
+        legacy: bool,
+    ) -> super::CoverageSession {
+        let guard = CoverageSession::new(cache.clone(), CommitmentLevel::Processed);
+        let session = guard.id;
+        let mut protocol = crate::head_cache::protocol::Protocol::default();
+        let events = coverage_events(10, 9)
+            .into_iter()
+            .chain(fee_events(charged_fee))
+            .flat_map(|mut event| {
+                if legacy {
+                    legacy_fee_event(&mut event);
+                }
+                cache.identify_fee_stream(session, &event);
+                protocol.adapt(Ok(event))
+            });
+        let source = futures_util::stream::iter(events).inspect(|event| {
+            observe_bank_metadata(cache, session, event.as_ref().unwrap());
+        });
+        let mut stream = BlockStream::<_, SubscribeUpdate, _>::new_with_config(
+            source,
+            DragonsmouthBlockCumulator::default(),
+            CommitmentLevel::Processed,
+            BLOCK_MACHINE_CONFIG,
+        );
+        while let Some(output) = stream.next().await {
+            handle_output(cache, session, output.unwrap());
+        }
+        guard
+    }
+
+    #[cfg(feature = "recent-prioritization-fees")]
+    fn legacy_fee_event(event: &mut SubscribeUpdate) {
+        use yellowstone_grpc_proto::prelude::subscribe_update::UpdateOneof;
+        match event.update_oneof.as_mut() {
+            Some(UpdateOneof::Slot(slot)) => slot.bank_id = None,
+            Some(UpdateOneof::Account(account)) => account.bank_id = None,
+            Some(UpdateOneof::Transaction(tx)) => tx.bank_id = 0,
+            Some(UpdateOneof::BlockMeta(meta)) => meta.bank_id = 0,
+            Some(UpdateOneof::Entry(entry)) => entry.bank_id = 0,
+            _ => {}
+        }
     }
 
     #[tokio::test]

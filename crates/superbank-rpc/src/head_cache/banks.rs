@@ -20,10 +20,18 @@ const PENDING_COMMITMENT_SLOTS: u64 = 64;
 type BankKey = (u64, u64); // (slot, node-local bank ID), within BankState::session
 
 /// Per-transaction rows, or the metric label of the first failed per-transaction check.
-type PreparedBank = Result<Vec<PreparedTransaction>, &'static str>;
+struct PreparedRows {
+    rows: Vec<PreparedTransaction>,
+    #[cfg(feature = "recent-prioritization-fees")]
+    fees: Option<super::fees::Distribution>,
+}
+
+type PreparedBank = Result<PreparedRows, &'static str>;
 
 #[derive(Default)]
 pub(super) struct BankState {
+    #[cfg(feature = "recent-prioritization-fees")]
+    fees: super::fees::FeeCache,
     session: u64,
     highest: u64,
     minimum_commitment: u8,
@@ -72,6 +80,10 @@ impl Held {
 
 #[derive(Default)]
 struct Bank {
+    #[cfg(feature = "recent-prioritization-fees")]
+    fee_confirmed_at: Option<Instant>,
+    #[cfg(feature = "recent-prioritization-fees")]
+    fees: Option<super::fees::Distribution>,
     metadata: Option<BlockMetadataRecord>,
     footer: Option<BlockFooterRecord>,
     transactions: Option<Vec<PreparedTransaction>>,
@@ -240,6 +252,8 @@ impl HeadCache {
         self.remove_unheld_slots(held.as_ref());
         state.session = state.session.checked_add(1).expect("head session overflow");
         self.retire(std::mem::take(&mut state.banks));
+        #[cfg(feature = "recent-prioritization-fees")]
+        self.retire(std::mem::take(&mut state.fees));
         state.selected.clear();
         state.canonical.clear();
         state.discarded.clear();
@@ -527,7 +541,7 @@ impl HeadCache {
         };
         let mut prepared = peek.then(|| {
             let started = Instant::now();
-            let prepared = prepare_bank(slot, &transactions);
+            let prepared = prepare_bank(slot, &transactions, self.fees_enabled);
             crate::metrics::head_cache_freeze_prepare(started.elapsed().as_secs_f64());
             prepared
         });
@@ -545,16 +559,17 @@ impl HeadCache {
             None => Err("metadata_missing"),
             Some(meta) if meta.blockhash != hash => Err("blockhash_mismatch"),
             Some(meta) => {
-                complete_bank(bank, slot, &transactions, &mut prepared).inspect_err(|reason| {
-                    tracing::warn!(
-                        slot,
-                        bank_id,
-                        reason,
-                        expected_transactions = meta.executed_transaction_count,
-                        received_transactions = transactions.len(),
-                        "head cache: incomplete or malformed bank"
-                    );
-                })
+                complete_bank(bank, slot, &transactions, &mut prepared, self.fees_enabled)
+                    .inspect_err(|reason| {
+                        tracing::warn!(
+                            slot,
+                            bank_id,
+                            reason,
+                            expected_transactions = meta.executed_transaction_count,
+                            received_transactions = transactions.len(),
+                            "head cache: incomplete or malformed bank"
+                        );
+                    })
             }
         };
         let rows = match checked {
@@ -565,8 +580,14 @@ impl HeadCache {
             }
         };
         bank.sealed_hash = Some(hash);
-        bank.transactions = Some(rows);
+        #[cfg(feature = "recent-prioritization-fees")]
+        {
+            bank.fees = rows.fees;
+        }
+        bank.transactions = Some(rows.rows);
         self.publish_bank(&mut state, key);
+        #[cfg(feature = "recent-prioritization-fees")]
+        state.publish_fees(key);
         self.check_resume(&mut state);
         self.retain_banks(&mut state);
     }
@@ -581,6 +602,8 @@ impl HeadCache {
     ) {
         let mut state = self.write_banks(BankOp::Commit);
         let key = (slot, bank_id);
+        #[cfg(feature = "recent-prioritization-fees")]
+        state.check_fee_replacement(session, key, commitment);
         if !self.accept_bank(&state, session, key) {
             return;
         }
@@ -609,6 +632,8 @@ impl HeadCache {
         }
         state.highest = state.highest.max(slot);
         let bank = state.banks.entry(key).or_default();
+        #[cfg(feature = "recent-prioritization-fees")]
+        bank.observe_fee_confirmation(commitment);
         let previous = bank
             .commitment
             .fetch_max(rank(commitment), Ordering::Release);
@@ -616,6 +641,8 @@ impl HeadCache {
             bank.observed_at = Some(std::time::Instant::now());
         }
         self.publish_bank(&mut state, key);
+        #[cfg(feature = "recent-prioritization-fees")]
+        state.publish_fees(key);
         let mut proof = self.coverage.write().expect("head coverage lock");
         // Track the newest observed status even when its content cannot be sealed yet;
         // latest-slot resolution must fail instead of silently choosing an older bank.
@@ -640,6 +667,8 @@ impl HeadCache {
             return;
         }
         let key = (slot, bank_id);
+        #[cfg(feature = "recent-prioritization-fees")]
+        state.invalidate_fee_bank(key);
         let removed = state.banks.remove(&key);
         state.discarded.insert(key);
         self.retire_banks(removed);
@@ -805,7 +834,11 @@ impl HeadCache {
 }
 
 /// Per-transaction checks in input order; `Err` is the metric label of the first failure.
-fn prepare_bank(slot: u64, transactions: &[SubscribeUpdateTransactionInfo]) -> PreparedBank {
+fn prepare_bank(
+    slot: u64,
+    transactions: &[SubscribeUpdateTransactionInfo],
+    _fees_enabled: bool,
+) -> PreparedBank {
     let mut indices = HashSet::with_capacity(transactions.len());
     let mut signatures = HashSet::with_capacity(transactions.len());
     let mut rows = Vec::with_capacity(transactions.len());
@@ -821,7 +854,13 @@ fn prepare_bank(slot: u64, transactions: &[SubscribeUpdateTransactionInfo]) -> P
             Err(_) => return Err("malformed_transaction"),
         }
     }
-    Ok(rows)
+    Ok(PreparedRows {
+        #[cfg(feature = "recent-prioritization-fees")]
+        fees: _fees_enabled
+            .then(|| super::fees::Distribution::prepare(&rows))
+            .flatten(),
+        rows,
+    })
 }
 
 /// `Err` names the first check that rejects the bank; it is a metric label. `prepared` is the
@@ -831,6 +870,7 @@ fn complete_bank(
     slot: u64,
     transactions: &[SubscribeUpdateTransactionInfo],
     prepared: &mut Option<PreparedBank>,
+    fees_enabled: bool,
 ) -> PreparedBank {
     let Some(metadata) = &bank.metadata else {
         return Err("metadata_missing");
@@ -843,7 +883,7 @@ fn complete_bank(
     }
     let rows = prepared
         .take()
-        .unwrap_or_else(|| prepare_bank(slot, transactions))?;
+        .unwrap_or_else(|| prepare_bank(slot, transactions, fees_enabled))?;
     match check_entries(bank, metadata) {
         Ok(()) => Ok(rows),
         Err(reason) => {
@@ -886,3 +926,95 @@ mod address_index_model;
 mod bench;
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(feature = "recent-prioritization-fees")]
+impl BankState {
+    fn check_fee_replacement(&mut self, session: u64, key: BankKey, commitment: CommitmentLevel) {
+        if session != self.session || commitment == CommitmentLevel::Processed {
+            return;
+        }
+        if self.fee_bank_id(key.0).is_some_and(|old| old != key.1) {
+            self.fees.conflicted = true;
+            self.fees.clear_history();
+        }
+    }
+
+    fn fee_bank_id(&self, slot: u64) -> Option<u64> {
+        self.canonical
+            .get(&slot)
+            .copied()
+            .or_else(|| self.fees.bank_id(slot))
+    }
+
+    fn invalidate_fee_bank(&mut self, key: BankKey) {
+        if self.fee_bank_id(key.0) == Some(key.1) {
+            self.fees.clear_history();
+        }
+    }
+
+    fn publish_fees(&mut self, key: BankKey) {
+        if self.canonical.get(&key.0) != Some(&key.1) || self.selected.get(&key.0) != Some(&key.1) {
+            return;
+        }
+        let Some(bank) = self.banks.get_mut(&key) else {
+            return;
+        };
+        if let (Some(meta), Some(observed), Some(fees)) = (
+            bank.metadata.as_ref(),
+            bank.fee_confirmed_at,
+            bank.fees.take(),
+        ) {
+            self.fees.publish(key.1, meta, observed, fees);
+        }
+    }
+}
+
+#[cfg(feature = "recent-prioritization-fees")]
+impl Bank {
+    fn observe_fee_confirmation(&mut self, commitment: CommitmentLevel) {
+        if commitment != CommitmentLevel::Processed {
+            self.fee_confirmed_at.get_or_insert_with(Instant::now);
+        }
+    }
+}
+
+#[cfg(feature = "recent-prioritization-fees")]
+impl HeadCache {
+    pub(crate) fn with_fees(mut self, enabled: bool) -> Self {
+        self.fees_enabled = enabled;
+        self
+    }
+
+    pub(super) fn identify_fee_stream(
+        &self,
+        session: u64,
+        event: &yellowstone_grpc_proto::prelude::SubscribeUpdate,
+    ) {
+        use yellowstone_grpc_proto::prelude::{SlotStatus, subscribe_update::UpdateOneof};
+        if self.fees_enabled
+            && let Some(UpdateOneof::Slot(slot)) = event.update_oneof.as_ref()
+            && slot.status == SlotStatus::SlotCreatedBank as i32
+        {
+            let mut state = self.banks.write().expect("head bank lock");
+            if state.session == session {
+                state.fees.identified = slot.bank_id.is_some();
+            }
+        }
+    }
+
+    pub(crate) fn recent_fees(
+        &self,
+        keys: &[solana_message::Address],
+        percentile: u16,
+    ) -> Option<Vec<solana_rpc_client_types::response::RpcPrioritizationFee>> {
+        let banks = self.banks.read().expect("head bank lock");
+        let now = Instant::now();
+        let (_, chain) = self
+            .coverage
+            .read()
+            .expect("head coverage lock")
+            .trusted_chain(CommitmentLevel::Confirmed, now)
+            .ok()?;
+        banks.fees.read(&chain, keys, percentile, now)
+    }
+}

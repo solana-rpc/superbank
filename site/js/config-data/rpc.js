@@ -716,6 +716,7 @@ export default {
       intro: 'In-memory cache of the newest slots, fed by a Yellowstone DragonsMouth gRPC stream and tried before the disk cache and ClickHouse. Build with `--features grpc-head-cache` (pulls in AGPL-3.0 `yellowstone-block-machine`) and set `HEAD_CACHE_ENABLED=true`.',
       requires: ['feature:grpc-head-cache', 'when:HEAD_CACHE_ENABLED=true'],
       items: [
+        opt('RECENT_PRIORITIZATION_FEES_ENABLED', { requires: ['feature:recent-prioritization-fees'], type: 'bool', default: 'false', text: 'Enable the getRecentPrioritizationFees POC when built with recent-prioritization-fees.' }),
         opt('HEAD_CACHE_ENABLED', { type: 'bool', default: 'false', text: 'Run the head cache. Without `DRAGONSMOUTH_ENDPOINT` it logs a warning and stays off.' }),
         opt('DRAGONSMOUTH_ENDPOINT', {
           type: 'url',

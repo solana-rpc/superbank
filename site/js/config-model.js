@@ -23,7 +23,7 @@ export const COMPONENTS = Object.freeze([superbank, rpc, solparq, solparqRead, v
 export const COMPONENT_IDS = Object.freeze(COMPONENTS.map((c) => c.id));
 
 // Cargo features of superbank-rpc, in the order the explorer lists them.
-export const FEATURES = Object.freeze(['grpc-head-cache', 'disk-cache', 'grpc-streaming', 'pyroscope']);
+export const FEATURES = Object.freeze(['grpc-head-cache', 'recent-prioritization-fees', 'disk-cache', 'grpc-streaming', 'pyroscope']);
 
 // `superbank --source` values (the jetstreamer plugin is a separate binary).
 export const SOURCES = Object.freeze(['grpc', 'fumarole', 'rpc', 'bigtable', 'solparq']);

@@ -7,6 +7,8 @@ pub(crate) mod ag_genesis_cert;
 mod block_ranges;
 pub(crate) mod blocks;
 pub(crate) mod encoding;
+#[cfg(feature = "recent-prioritization-fees")]
+mod prioritization_fees;
 pub(crate) mod signatures;
 pub(crate) mod transactions;
 pub(crate) mod types;
@@ -687,8 +689,16 @@ fn metrics_method_label(method: &str) -> &'static str {
         "getFirstAvailableBlock" => "getFirstAvailableBlock",
         "minimumLedgerSlot" => "minimumLedgerSlot",
         "getTransaction" => "getTransaction",
-        _ => METRICS_UNKNOWN_METHOD,
+        _ => optional_method_label(method),
     }
+}
+
+fn optional_method_label(_method: &str) -> &'static str {
+    #[cfg(feature = "recent-prioritization-fees")]
+    if _method == "getRecentPrioritizationFees" {
+        return "getRecentPrioritizationFees";
+    }
+    METRICS_UNKNOWN_METHOD
 }
 
 #[derive(Debug)]
@@ -720,22 +730,36 @@ type BatchItemResponse = Value;
 type BatchItemTaskResult = Result<BatchItemResponse, StatusCode>;
 type BatchTaskOutput = (usize, Value, BatchItemTaskResult);
 
-fn parse_json_rpc_request(value: Value) -> Result<NormalizedJsonRpcRequest, RequestParseError> {
+fn named_params_error(value: &Value, _state: &AppState) -> Option<&'static str> {
+    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || !value.get("params").is_some_and(Value::is_object)
+    {
+        return None;
+    }
+    match value.get("method").and_then(Value::as_str) {
+        Some("getAgGenesisCert") => Some("Invalid params: expected no parameters"),
+        #[cfg(feature = "recent-prioritization-fees")]
+        Some("getRecentPrioritizationFees") if _state.recent_prioritization_fees_enabled => {
+            Some("`params` should be an array")
+        }
+        _ => None,
+    }
+}
+
+fn parse_json_rpc_request(
+    value: Value,
+    state: &AppState,
+) -> Result<NormalizedJsonRpcRequest, RequestParseError> {
     let request_id = value
         .as_object()
         .and_then(|object| object.get("id").cloned())
         .unwrap_or(Value::Null);
 
-    // Agave's no-parameter method rejects named params as invalid params.
-    // Keep the existing request parsing behavior for all historical methods.
-    if value.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-        && value.get("method").and_then(Value::as_str) == Some("getAgGenesisCert")
-        && value.get("params").is_some_and(Value::is_object)
-    {
+    if let Some(message) = named_params_error(&value, state) {
         return Err(RequestParseError {
             id: request_id,
             code: -32602,
-            message: "Invalid params: expected no parameters",
+            message,
         });
     }
 
@@ -948,6 +972,19 @@ async fn response_to_json_value(response: Response) -> Result<Value, StatusCode>
     Ok(value)
 }
 
+fn optional_method(
+    _state: &AppState,
+    method: &str,
+    id: Value,
+    _params: Option<Vec<Value>>,
+) -> Response {
+    #[cfg(feature = "recent-prioritization-fees")]
+    if method == "getRecentPrioritizationFees" && _state.recent_prioritization_fees_enabled {
+        return prioritization_fees::handle(_state, id, _params);
+    }
+    json_rpc_error_response(id, -32601, format!("Method not found: {method}"), None)
+}
+
 async fn dispatch_json_rpc_request(
     state: Arc<AppState>,
     req: JsonRpcRequest,
@@ -1071,12 +1108,7 @@ async fn dispatch_json_rpc_request(
             "getTransaction" => {
                 transactions::handle_get_transaction(state, id_for_dispatch, params).await
             }
-            _ => Ok(json_rpc_error_response(
-                id_for_dispatch,
-                -32601,
-                format!("Method not found: {method_str}"),
-                None,
-            )),
+            _ => Ok(optional_method(&state, method_str, id_for_dispatch, params)),
         }
     });
     let dispatch =
@@ -1233,7 +1265,7 @@ async fn handle_single_request(
     request_metric_labels: metrics::RequestHeaderMetricLabels,
     request_value: Value,
 ) -> Result<Response, StatusCode> {
-    let request = match parse_json_rpc_request(request_value) {
+    let request = match parse_json_rpc_request(request_value, &state) {
         Ok(request) => request,
         Err(err) => {
             return Ok(json_rpc_error_response(err.id, err.code, err.message, None));
@@ -1282,7 +1314,7 @@ async fn execute_batch_requests(
     let mut join_set: JoinSet<BatchTaskOutput> = JoinSet::new();
 
     for (idx, request_value) in requests.into_iter().enumerate() {
-        match parse_json_rpc_request(request_value) {
+        match parse_json_rpc_request(request_value, &state) {
             Ok(request) => {
                 if state
                     .rpc_parameter_filters

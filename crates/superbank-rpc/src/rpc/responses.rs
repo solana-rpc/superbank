@@ -155,10 +155,14 @@ pub(crate) fn json_rpc_internal_error_response(id: Value) -> Response {
 }
 
 pub(crate) fn json_rpc_node_unhealthy_response(id: Value) -> Response {
+    json_rpc_unhealthy_response(id, "Node is unhealthy")
+}
+
+pub(crate) fn json_rpc_unhealthy_response(id: Value, message: &'static str) -> Response {
     json_rpc_error_response(
         id,
         JSON_RPC_SERVER_ERROR_NODE_UNHEALTHY as i32,
-        "Node is unhealthy",
+        message,
         Some(json!({ "numSlotsBehind": Value::Null })),
     )
 }

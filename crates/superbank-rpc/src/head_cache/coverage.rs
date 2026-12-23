@@ -329,7 +329,7 @@ impl HeadCoverage {
     /// The trusted newest tip at `commitment` and its verified chain: a connected
     /// subscription, a tip advanced within [`TIP_MAX_AGE`], and at least one verified parent
     /// edge (or the genesis root). This is the single definition of a trusted tip.
-    fn trusted_chain(
+    pub(super) fn trusted_chain(
         &self,
         commitment: CommitmentLevel,
         now: Instant,
