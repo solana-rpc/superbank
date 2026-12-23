@@ -6867,6 +6867,8 @@ dependencies = [
 name = "superbank-rpc"
 version = "0.8.1"
 dependencies = [
+ "agave-feature-set",
+ "agave-reserved-account-keys",
  "async-stream",
  "axum",
  "base64 0.22.1",
@@ -6918,6 +6920,8 @@ dependencies = [
  "solana-message",
  "solana-rpc-client-api",
  "solana-rpc-client-types",
+ "solana-runtime-transaction",
+ "solana-sdk-ids",
  "solana-signature",
  "solana-signer 4.0.0",
  "solana-storage-proto",

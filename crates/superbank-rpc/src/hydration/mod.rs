@@ -22,7 +22,11 @@ pub(crate) use meta::build_transaction_status_meta_for_accounts;
 #[cfg(any(test, feature = "grpc-streaming"))]
 pub(crate) use meta::parse_reward_type;
 pub(crate) use meta::parse_transaction_error_display;
-#[cfg(any(test, feature = "grpc-streaming"))]
+#[cfg(any(
+    test,
+    feature = "grpc-streaming",
+    feature = "recent-prioritization-fees"
+))]
 pub(crate) use transaction::build_versioned_transaction;
 pub(crate) use transaction::hydrate_transaction_record;
 
