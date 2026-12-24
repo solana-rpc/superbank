@@ -37,6 +37,16 @@ new rows. The rebuild scripts under `scripts/analysis/` are optional historical 
 memo-v4 transactions ingested before this deployment and do not need to run during the online
 upgrade.
 
+SIMD-0759 v2 transactions add four array columns to `transactions`: `tx_typed_signature_scheme`
+(0 = Ed25519, 1 = ML-DSA-44), `tx_typed_signature_bump`, `tx_typed_signature_public_key` and
+`tx_typed_signature_bytes`. They hold the original signatures, one element per signature in
+transaction order. As in the serialized transaction, an Ed25519 signature has bump 0 and an empty
+public key; its public key is the account key at the same index. Only v2 rows fill these columns:
+`signature` and `tx_signatures` of a v2 row hold the transaction ID padded with 32 `0xff` bytes,
+while earlier versions keep their originals in `tx_signatures`. Apply `transactions.sql` before
+upgrading the ingestor or `superbank-verify`. Existing v2 rows read as empty arrays until their
+slots are ingested again.
+
 GSFA note:
 - Current GSFA DDL defines `default.gsfa` as the materialized view and query surface.
 - In clustered deployments, `default.gsfa` uses `ENGINE = Distributed(..., 'gsfa_local',

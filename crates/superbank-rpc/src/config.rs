@@ -2098,6 +2098,7 @@ mod config_tests {
         for bad in [
             "encoding=xml",
             "transactionDetails=most",
+            "transactionDetails=ids",
             "rewards=yes",
             "maxSupportedTransactionVersion=256",
             "commitment=confirmed",

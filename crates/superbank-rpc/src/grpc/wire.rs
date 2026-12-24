@@ -187,6 +187,7 @@ fn serialize_transaction(transaction: VersionedTransaction) -> Result<Vec<u8>, S
 
 fn encode_transaction_status_meta(meta: &TransactionStatusMeta) -> Result<Vec<u8>, Status> {
     let proto = storage_proto::TransactionStatusMeta {
+        loaded_accounts_data_size: meta.loaded_accounts_data_size,
         err: match &meta.status {
             Ok(()) => None,
             Err(err) => Some(storage_proto::TransactionError {
@@ -547,6 +548,9 @@ mod tests {
         use base64::Engine as _;
         use solana_transaction_status::UiTransactionEncoding;
 
+        // Protocol limit for a v1 transaction (SIMD-0385); the SDK constant is deprecated.
+        const MAX_V1_TRANSACTION_SIZE: usize = 4096;
+
         let mut record = record_with_accounts(vec![[1; 32], [2; 32]]);
         record.tx_version = Some(1);
         record.tx_num_readonly_unsigned_accounts = 1;
@@ -558,8 +562,7 @@ mod tests {
         let overhead = wincode::serialize(&build_versioned_transaction(&record).unwrap())
             .unwrap()
             .len();
-        record.tx_instructions_data[0] =
-            vec![42; solana_message::v1::MAX_TRANSACTION_SIZE - overhead];
+        record.tx_instructions_data[0] = vec![42; MAX_V1_TRANSACTION_SIZE - overhead];
         let heights = vec![
             Some(2),
             Some(3),
@@ -580,7 +583,7 @@ mod tests {
         let tx = build_versioned_transaction(&record).unwrap();
         tx.sanitize().unwrap();
         let expected = wincode::serialize(&tx).unwrap();
-        assert_eq!(expected.len(), solana_message::v1::MAX_TRANSACTION_SIZE);
+        assert_eq!(expected.len(), MAX_V1_TRANSACTION_SIZE);
         assert_eq!(serialize_transaction(tx).unwrap(), expected);
         let meta = build_transaction_status_meta(&record).unwrap().unwrap();
         let bytes = encode_transaction_status_meta(&meta).unwrap();
@@ -639,6 +642,7 @@ mod tests {
             InnerInstruction, InnerInstructions, TransactionTokenBalance,
         };
         let populated = TransactionStatusMeta {
+            loaded_accounts_data_size: Some(4096),
             status: Err(solana_transaction_error::TransactionError::AccountNotFound),
             fee: 5000,
             pre_balances: vec![10000, 42],

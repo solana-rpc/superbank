@@ -33,6 +33,8 @@ Notes:
   inconsistent source data returns internal error (`-32603`) without populating the serialized
   response cache. A subsequent request can succeed once storage is repaired. Metadata-only
   (`transactionDetails: "none"`) requests and valid empty blocks remain supported.
+- `getBlock` rejects `transactionDetails: "ids"` with `-32602` until the v2 transaction ID response is
+  implemented.
 - JSON-RPC batch envelopes are supported. Batch execution is bounded by
   `RPC_MAX_BATCH_SIZE` and `RPC_BATCH_CONCURRENCY_LIMIT`.
 - Requests without an `id` are normalized to `id: null` and still return
@@ -421,6 +423,10 @@ Apply `transactions.sql` before the materialized-view schemas (`gsfa*.sql`, `sig
 `token_owner_activity.sql`) because those views read from the transactions table. If you use
 `gsfa_hot.sql`, apply `gsfa_nohot.sql` instead of `gsfa.sql`, then apply `gsfa_hot.sql`.
 
+`transactions.sql` also adds four `tx_typed_signature_*` columns (`scheme`, `bump`, `public_key`,
+`bytes`) for the original signatures of SIMD-0759 v2 transactions. Apply it before upgrading the
+ingestor or `superbank-verify`. `superbank-rpc` does not read these columns.
+
 For the Agave 4.2 rollout, apply transaction-column and materialized-view DDL first, deploy
 `superbank-rpc` next (disk-cache schema 3 intentionally rebuilds existing caches), and only then
 deploy ingestion with transaction version 1 enabled. Rolling back the RPC binary is safe only
@@ -582,7 +588,7 @@ The optional first parameter is an array of up to 128 public keys, counted befor
 
 Percentile selection follows the public historical implementation. It accepts zero as the minimum and rejects values above 10000. Sorted samples retain ties. For a nonempty set of size `n`, the zero-based index is `min(percentile, 9999) * n / 10000` with integer division. Thus 9999 and 10000 select the same sample, which can fall below the maximum for more than 10000 samples. [Historical percentile implementation](https://github.com/rpcpool/solana-public/blob/v1.17.23-getrpf/runtime/src/prioritization_fee.rs)
 
-The fee model uses Agave v4.5.0-rc.1 with its feature set and reserved keys fully activated and default account lock limits (64 for legacy/v0, 96 for v1 under this profile). The stream supplies the vote marker, landed transaction, charged fee and resolved lookup addresses. A nonzero charged fee on a landed transaction stands in for a fee-paying commit, including a failed execution that paid a fee. The model excludes simple votes, invalid configurations or locks, and zero compute limits. It computes effective prices from the priority fee and requested or default limit. For example, a legacy bid of 1 micro-lamport at a 200000-unit limit rounds up to a one-lamport priority fee, producing an effective price of 5. V1 uses its inline priority fee in lamports. [Agave fee cache](https://github.com/anza-xyz/agave/blob/v4.5.0-rc.1/runtime/src/prioritization_fee_cache.rs) · [Agave transaction configuration](https://github.com/anza-xyz/agave/blob/v4.5.0-rc.1/runtime-transaction/src/transaction_meta.rs)
+The fee model uses Agave 5.0.0-alpha.2 (`apfitzge/agave` at `6f54b247`) with its feature set and reserved keys fully activated and default account lock limits (64 for legacy/v0, 96 for v1 under this profile). The stream supplies the vote marker, landed transaction, charged fee and resolved lookup addresses. A nonzero charged fee on a landed transaction stands in for a fee-paying commit, including a failed execution that paid a fee. The model excludes simple votes, invalid configurations or locks, and zero compute limits. It computes effective prices from the priority fee and requested or default limit. For example, a legacy bid of 1 micro-lamport at a 200000-unit limit rounds up to a one-lamport priority fee, producing an effective price of 5. V1 uses its inline priority fee in lamports. [Agave fee cache](https://github.com/apfitzge/agave/blob/6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7/runtime/src/prioritization_fee_cache.rs) · [Agave transaction configuration](https://github.com/apfitzge/agave/blob/6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7/runtime-transaction/src/transaction_meta.rs)
 
 Only complete, identified banks contribute. A confirmed bank with no eligible transactions advances coverage without consuming a sample slot. Cache history starts over on a session change, a known canonical fork, or a break in the observed parent chain. Late older banks cannot extend the current history. Contradictory confirmed identities for one slot suppress results until a new subscription. A healthy cache with no samples returns an empty array. On startup or when fee coverage is stale, disconnected, or unverifiable, valid requests receive JSON-RPC error `-32005` with message `Recent prioritization fee data unavailable` and `numSlotsBehind: null`. A result requires a trusted confirmed tip matching the latest fee observation and a fee confirmation age within the head freshness limit. The feed does not supply the validator's feature activations or operator lock-limit overrides. Validator parity and production freshness are unverified.
 

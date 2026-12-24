@@ -33,15 +33,15 @@ serde_yaml = "0.9"
 reqwest = { version = "0.12", features = ["stream"] }
 solana-commitment-config = "3.0.0"
 solana-message = { version = "6.0.0", features = ["serde", "wincode"] }
-solana-rpc-client = "=4.5.0-rc.1"
-solana-rpc-client-api = "=4.5.0-rc.1"
-solana-rpc-client-types = "=4.5.0-rc.1"
-solana-storage-bigtable = { version = "=4.5.0-rc.1", features = ["agave-unstable-api"] }
+solana-rpc-client = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7" }
+solana-rpc-client-api = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7" }
+solana-rpc-client-types = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7" }
+solana-storage-bigtable = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7", features = ["agave-unstable-api"] }
 solana-signature = "3.4.0"
-solana-transaction = { version = "6.0.0", features = ["serde", "wincode"] }
+solana-transaction = { version = "6.0.0", features = ["blake3", "serde", "wincode"] }
 solana-transaction-error = { version = "4.1.0", features = ["serde", "wincode"] }
-solana-transaction-status = "=4.5.0-rc.1"
-solana-transaction-status-client-types = "=4.5.0-rc.1"
+solana-transaction-status = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7" }
+solana-transaction-status-client-types = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7" }
 superbank-solparq = { path = "../superbank-solparq" }
 tokio.workspace = true
 tokio-util.workspace = true
@@ -54,7 +54,8 @@ yellowstone-grpc-proto = "14.0.1"
 wincode = "0.6.2"
 
 [dev-dependencies]
-solana-storage-proto = { version = "=4.5.0-rc.1", features = ["agave-unstable-api"] }
+solana-storage-proto = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7", features = ["agave-unstable-api"] }
+solana-typed-signature = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
 solana-address = "1.1.0"
 solana-hash = "4.3.0"
 tokio = { workspace = true, features = ["test-util"] }

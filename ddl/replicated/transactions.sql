@@ -18,6 +18,12 @@ CREATE TABLE IF NOT EXISTS default.transactions_local ON CLUSTER '{cluster}'
     tx_config_loaded_accounts_data_size_limit Nullable(UInt32),
     tx_config_heap_size                Nullable(UInt32),
     tx_signatures                      Array(FixedString(64)),
+    -- Original signatures of a v2 (SIMD-0759) transaction, one element per signature in
+    -- transaction order. Empty for earlier versions, whose tx_signatures are the originals.
+    tx_typed_signature_scheme          Array(UInt8),
+    tx_typed_signature_bump            Array(UInt8),
+    tx_typed_signature_public_key      Array(String),
+    tx_typed_signature_bytes           Array(String),
     tx_num_required_signatures         UInt8,
     tx_num_readonly_signed_accounts    UInt8,
     tx_num_readonly_unsigned_accounts  UInt8,
@@ -95,6 +101,10 @@ CREATE TABLE IF NOT EXISTS default.transactions ON CLUSTER '{cluster}'
     tx_config_loaded_accounts_data_size_limit Nullable(UInt32),
     tx_config_heap_size                Nullable(UInt32),
     tx_signatures                      Array(FixedString(64)),
+    tx_typed_signature_scheme          Array(UInt8),
+    tx_typed_signature_bump            Array(UInt8),
+    tx_typed_signature_public_key      Array(String),
+    tx_typed_signature_bytes           Array(String),
     tx_num_required_signatures         UInt8,
     tx_num_readonly_signed_accounts    UInt8,
     tx_num_readonly_unsigned_accounts  UInt8,
@@ -170,3 +180,14 @@ ALTER TABLE default.transactions ON CLUSTER '{cluster}'
     ADD COLUMN IF NOT EXISTS tx_config_compute_unit_limit Nullable(UInt32) AFTER tx_config_priority_fee,
     ADD COLUMN IF NOT EXISTS tx_config_loaded_accounts_data_size_limit Nullable(UInt32) AFTER tx_config_compute_unit_limit,
     ADD COLUMN IF NOT EXISTS tx_config_heap_size Nullable(UInt32) AFTER tx_config_loaded_accounts_data_size_limit;
+
+ALTER TABLE default.transactions_local ON CLUSTER '{cluster}'
+    ADD COLUMN IF NOT EXISTS tx_typed_signature_scheme Array(UInt8) AFTER tx_signatures,
+    ADD COLUMN IF NOT EXISTS tx_typed_signature_bump Array(UInt8) AFTER tx_typed_signature_scheme,
+    ADD COLUMN IF NOT EXISTS tx_typed_signature_public_key Array(String) AFTER tx_typed_signature_bump,
+    ADD COLUMN IF NOT EXISTS tx_typed_signature_bytes Array(String) AFTER tx_typed_signature_public_key;
+ALTER TABLE default.transactions ON CLUSTER '{cluster}'
+    ADD COLUMN IF NOT EXISTS tx_typed_signature_scheme Array(UInt8) AFTER tx_signatures,
+    ADD COLUMN IF NOT EXISTS tx_typed_signature_bump Array(UInt8) AFTER tx_typed_signature_scheme,
+    ADD COLUMN IF NOT EXISTS tx_typed_signature_public_key Array(String) AFTER tx_typed_signature_bump,
+    ADD COLUMN IF NOT EXISTS tx_typed_signature_bytes Array(String) AFTER tx_typed_signature_public_key;

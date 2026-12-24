@@ -574,6 +574,8 @@ fn parse_prebuild_shape(value: &str) -> Result<PrebuildShape, String> {
     let encoding = encoding.unwrap_or(UiTransactionEncoding::Json);
     crate::handlers::encoding::validate_transaction_encoding(encoding, max_version)
         .map_err(str::to_string)?;
+    crate::handlers::encoding::validate_transaction_details(transaction_details)
+        .map_err(str::to_string)?;
     Ok(PrebuildShape {
         encoding,
         transaction_details: transaction_details.unwrap_or_default(),

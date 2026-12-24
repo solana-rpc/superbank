@@ -1857,6 +1857,11 @@ fn map_transaction(
             .and_then(|config| config.loaded_accounts_data_size_limit),
         tx_config_heap_size: message.config.as_ref().and_then(|config| config.heap_size),
         tx_signatures,
+        // The gRPC message has no v2 form, so there are no typed signatures to store.
+        tx_typed_signature_scheme: Vec::new(),
+        tx_typed_signature_bump: Vec::new(),
+        tx_typed_signature_public_key: Vec::new(),
+        tx_typed_signature_bytes: Vec::new(),
         tx_num_required_signatures: header
             .num_required_signatures
             .try_into()
