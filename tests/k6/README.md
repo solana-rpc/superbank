@@ -725,6 +725,7 @@ server-side JSON-RPC failures are promoted to HTTP `503`; those responses count 
 | `HEADCACHE_STRICT_PROCESSED_BLOCK_TIME` | `0` | Fail when processed tx has missing/invalid `blockTime` |
 | `LOG_FILE` | (none) | Replay test input CSV path |
 | `TRAFFIC_MULTIPLIER` | `1` | Replay test speed multiplier |
+| `REPLAY_VUS` | `10`, or the number of requests in the log if lower | Replay test virtual users |
 | `FUZZ_VALID_RATIO` | `0.35` | Ratio of valid requests in fuzz test (0-1) |
 | `FUZZ_METHODS` | (none) | Comma/space-separated list of RPC methods to fuzz |
 | `FUZZ_DEBUG_FAILURES` | `0` | When set, prints failure details (fuzz-test-rpc-params) |
