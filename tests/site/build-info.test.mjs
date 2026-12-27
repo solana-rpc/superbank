@@ -53,8 +53,8 @@ test('workspaceField reads only the [workspace.package] table', () => {
 });
 
 test('composeImageTags and importmapVersions collect distinct values', () => {
-  const yaml = `services:\n  a:\n    image: clickhouse/clickhouse-server:26.1.2.11\n  b:\n    image: "clickhouse/clickhouse-server:26.1.2.11"\n  c:\n    image: other/clickhouse/clickhouse-server:1\n`;
-  assert.deepEqual(composeImageTags(yaml, 'clickhouse/clickhouse-server'), ['26.1.2.11']);
+  const yaml = `services:\n  a:\n    image: clickhouse/clickhouse-server:26.8.36.3\n  b:\n    image: "clickhouse/clickhouse-server:26.8.36.3"\n  c:\n    image: other/clickhouse/clickhouse-server:1\n`;
+  assert.deepEqual(composeImageTags(yaml, 'clickhouse/clickhouse-server'), ['26.8.36.3']);
   const html = `"three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",\n"three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"\n"x": "https://cdn.jsdelivr.net/npm/threejs-extra@2.0.0/x.js"`;
   assert.deepEqual(importmapVersions(html, 'three'), ['0.186.1']);
 });

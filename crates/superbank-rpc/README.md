@@ -5,6 +5,12 @@ writer that matches the same schemas).
 
 See the [Agave 4.4 compatibility and rollout notes](../../docs/agave-4.4-compatibility.md) for request validation, parsed JSON changes, VAT rewards, and ingestion boundaries. See the [Agave 4.5 compatibility notes](../../docs/agave-4.5-compatibility.md) for block revenue sharing rewards and the block-range context check. Build with the pinned Rust 1.99.1 toolchain.
 
+## ClickHouse version
+
+`superbank-rpc` requires ClickHouse 26.8.10.6 or newer. On some older releases, granule pruning on a reverse-key (`DESC`) table can skip matching granules for the cursor `slot < S OR (slot = S AND slot_idx < I)`. Address pages then lose rows while the request still returns HTTP 200.
+
+At startup the server runs `SELECT version()` on `CLICKHOUSE_URL` and, when the disk cache is enabled, on `DISK_CACHE_CLICKHOUSE_URL`. It exits with an error if either version is too old or cannot be parsed. The check sees only the server that answers each URL, so verify the other shards and replicas of a cluster yourself.
+
 ## Supported methods
 
 - `getSignaturesForAddress`
@@ -737,7 +743,7 @@ Full and accounts `getBlock` responses with at least 256 transactions are hydrat
 
 The configured cache database is exclusively owned by this feature. A nonempty database without the Superbank ownership marker is rejected and never modified. A source schema fingerprint change rebuilds only a correctly marked cache database. Treat the instance and database as semi-ephemeral.
 
-By default, local initialization failures do not block RPC startup. Reads continue against the source cluster while a background supervisor retries local initialization. `DISK_CACHE_REQUIRED=true` makes initialization a startup requirement and makes `/health` return HTTP 503 when the local cache is not ready or cannot answer a health query.
+By default, local initialization failures do not block RPC startup. Reads continue against the source cluster while a background supervisor retries local initialization. The exception is an unsupported local ClickHouse version (see [ClickHouse version](#clickhouse-version)): if it is detected at startup, the server exits. `DISK_CACHE_REQUIRED=true` makes initialization a startup requirement and makes `/health` return HTTP 503 when the local cache is not ready or cannot answer a health query.
 
 `GET /ready` on the RPC listener keeps a cold cache out of a load balancer. Set `DISK_CACHE_WARMUP_SLOTS` to the number of newest slots that the cache must cover first. After each forward round, the forwarder checks the slots from the claimable tip (the source finalized tip minus `DISK_CACHE_REPAIR_MIN_LAG_SLOTS`) down to that depth. When each of them is covered or given up, `/ready` changes from HTTP 503 to HTTP 200 and stays there until the process exits. A later gap, a fill stall or source lag does not make it fail again, so a source incident cannot remove every node at once. After a restart on a kept cache, it passes as soon as the forwarder fills the slots that arrived during the restart. `/ready` does not repeat the `/health` checks. With `DISK_CACHE_WARMUP_SLOTS=0` or the cache disabled, it always returns HTTP 200. `superbank_disk_cache_warm` is `1` after the check passes.
 
@@ -1527,14 +1533,14 @@ Separate handler samples include fixture state creation, hydration, response con
 
 ## Local cache payload layout benchmark
 
-`scripts/test/benchmark-cache-payload-layout.py` compares eight payload-table layouts using an owned native ClickHouse 26.1.2.11 process. It tests row granularity 8192, 1024, 256 and 64 with default compression blocks or 16 KiB minimum / 64 KiB maximum blocks, keeping the byte granularity limit at 10 MiB. Signature-table settings remain fixed. No live endpoint is accepted.
+`scripts/test/benchmark-cache-payload-layout.py` compares eight payload-table layouts using an owned native ClickHouse 26.8.36.3 process. It tests row granularity 8192, 1024, 256 and 64 with default compression blocks or 16 KiB minimum / 64 KiB maximum blocks, keeping the byte granularity limit at 10 MiB. Signature-table settings remain fixed. No live endpoint is accepted.
 
 Build the ignored Rust harness and use the `superbank_rpc` library-test executable path printed by Cargo:
 
 ```bash
 cargo test -p superbank-rpc --all-features --locked --lib --no-run
 python3 scripts/test/benchmark-cache-payload-layout.py \
-  --clickhouse /path/to/clickhouse-26.1.2.11 \
+  --clickhouse /path/to/clickhouse-26.8.36.3 \
   --harness /path/to/target/debug/deps/superbank_rpc-HASH \
   --output /tmp/superbank-payload-layout-results
 ```
@@ -1717,7 +1723,7 @@ metadata and projection reads before testing partial-block rejection and recover
 ## Address latency regressions
 
 The normal Rust suite checks bound deduplication, resolved SQL and unknown-partition probe limits.
-For end-to-end coverage against a disposable loopback ClickHouse (26.1.2.11), run:
+For end-to-end coverage against a disposable loopback ClickHouse (26.8.36.3), run:
 
 ```bash
 DISK_CACHE_TEST_URL=http://127.0.0.1:18195 \

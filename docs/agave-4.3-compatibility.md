@@ -44,7 +44,7 @@ The complexity gate requires `rust-code-analysis-cli 0.0.25`: new functions must
 
 ## Local acceptance
 
-The checks below cover the Agave 4.3 contract. They need a disposable ClickHouse **26.1.2.11**. ClickHouse 25.6 cannot create the existing reverse-key disk-cache schema. Local throughput from these runs is a smoke test, not a capacity measure or a live Agave comparison.
+The checks below cover the Agave 4.3 contract. They need a disposable ClickHouse **26.8.36.3**. ClickHouse 25.6 cannot create the existing reverse-key disk-cache schema. Local throughput from these runs is a smoke test, not a capacity measure or a live Agave comparison.
 
 | Area | Covered by |
 | --- | --- |

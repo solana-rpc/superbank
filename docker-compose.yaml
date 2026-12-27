@@ -1,6 +1,6 @@
 services:
   clickhouse:
-    image: clickhouse/clickhouse-server:26.1.2.11
+    image: clickhouse/clickhouse-server:26.8.36.3
     restart: unless-stopped
     environment:
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
@@ -23,7 +23,7 @@ services:
       start_period: 10s
 
   clickhouse-ddl:
-    image: clickhouse/clickhouse-server:26.1.2.11
+    image: clickhouse/clickhouse-server:26.8.36.3
     depends_on:
       clickhouse:
         condition: service_healthy

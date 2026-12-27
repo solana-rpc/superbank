@@ -49,11 +49,11 @@ docker run -d --name clickhouse \
   --ulimit nofile=262144:262144 \
   -e CLICKHOUSE_SKIP_USER_SETUP=1 \
   -p 8123:8123 -p 9000:9000 \
-  clickhouse/clickhouse-server:26.1.2.11
+  clickhouse/clickhouse-server:26.8.36.3
 ```
 
 `CLICKHOUSE_SKIP_USER_SETUP=1` makes the image's `default` user reachable through the mapped
-ports for local development. Without it, 26.1.x images can reject host-side connections with an
+ports for local development. Without it, the image can reject host-side connections with an
 authentication error that looks like a bad password. Do not use this insecure local-only setting
 for production ClickHouse.
 

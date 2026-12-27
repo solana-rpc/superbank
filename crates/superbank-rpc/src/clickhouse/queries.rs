@@ -303,8 +303,8 @@ fn append_transactions_for_address_slot_filter_conditions(
     filter: &NumericFilter<u64>,
     conditions: &mut Vec<String>,
 ) {
-    // Qualification build: requires a ClickHouse version with corrected reverse-key
-    // pruning. Bare key predicates avoid per-query primary-index column transforms.
+    // Requires corrected reverse-key pruning (see `MINIMUM_CLICKHOUSE_VERSION`).
+    // Bare key predicates avoid per-query primary-index column transforms.
     let slot_expr = "slot";
     if let Some(value) = filter.eq {
         conditions.push(format!("{slot_expr} = {value}"));
@@ -604,7 +604,7 @@ pub(crate) fn build_pagination_clauses(
 ) -> (String, String) {
     let mut conditions = Vec::new();
     // Preserve same-slot boundaries while comparing the indexed columns directly.
-    // This qualification build requires corrected ClickHouse reverse-key pruning.
+    // Requires corrected reverse-key pruning (see `MINIMUM_CLICKHOUSE_VERSION`).
 
     if let Some(before) = before {
         let condition = match before {

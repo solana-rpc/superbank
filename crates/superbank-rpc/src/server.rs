@@ -1144,7 +1144,7 @@ async fn start_disk_cache(
 
     let initial = match DiskCache::open(disk_cfg.clone(), clickhouse).await {
         Ok(cache) => Some(Arc::new(cache)),
-        Err(err) if args.disk_cache_required => {
+        Err(err) if err.stops_startup(args.disk_cache_required) => {
             return Err(RpcError::Config(format!("disk cache open failed: {err}")));
         }
         Err(err) => {

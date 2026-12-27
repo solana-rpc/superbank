@@ -130,7 +130,7 @@ class Experiment:
                 raise RuntimeError('owned ClickHouse exited; inspect stderr/error logs')
             try:
                 version = self.query('SELECT version()').strip()
-                assert version == '26.1.2.11', version
+                assert version == '26.8.36.3', version
                 break
             except OSError:
                 time.sleep(.5)

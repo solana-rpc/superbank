@@ -7,8 +7,7 @@ selects the Solana network; there is no `--testnet` flag.
 ## ClickHouse
 
 Install the ClickHouse binary and the Rust/native build prerequisites listed in
-the root Dockerfile. The native setup has been exercised with ClickHouse
-26.8.1.2041. Use a dedicated data directory so testnet rows cannot mix with another
+the root Dockerfile. `superbank-rpc` requires ClickHouse 26.8.10.6 or newer. Use a dedicated data directory so testnet rows cannot mix with another
 network's rows. Choose a directory on local disk (for example, ext4), not a
 network/FUSE mount. The following commands run from the repository root:
 

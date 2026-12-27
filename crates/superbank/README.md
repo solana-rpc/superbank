@@ -405,7 +405,7 @@ cargo run -p superbank -- --config path/to/superbank.yaml
 
 ## Agave 4.3 archive regression
 
-Build the production binaries and run against a disposable loopback ClickHouse 26.1 or newer (the test creates and drops only uniquely named test databases):
+Build the production binaries and run against a disposable loopback ClickHouse 26.8.10.6 or newer (the test creates and drops only uniquely named test databases):
 
 ```sh
 cargo build -p superbank -p superbank-solparq -p superbank-rpc --all-features --locked
