@@ -707,6 +707,21 @@ fn coverage_from_metadata(
     covered.into_iter().collect()
 }
 
+/// `PREWHERE` keeps ClickHouse from loading the column statistics of every source part
+/// at planning, which is a remote read for each part on object storage.
+fn native_forward_select(
+    source_table: &str,
+    column_list: &str,
+    range: SlotRange,
+    order_and_limit: &str,
+    settings: &str,
+) -> String {
+    format!(
+        "SELECT {column_list} FROM {source_table} PREWHERE slot BETWEEN {} AND {}{order_and_limit}{settings}",
+        range.start, range.end,
+    )
+}
+
 async fn native_forward(
     cache: &DiskCache,
     source: &ClickHouseClient,
@@ -744,12 +759,12 @@ async fn native_forward(
             timeout.as_secs_f64().ceil().max(1.0) as u64
         )
     });
-    let select = format!(
-        "SELECT {column_list} FROM {} WHERE slot BETWEEN {} AND {}{order_and_limit}{}",
-        table.logical_name,
-        range.start,
-        range.end,
-        settings.as_deref().unwrap_or_default()
+    let select = native_forward_select(
+        &table.logical_name,
+        &column_list,
+        range,
+        order_and_limit,
+        settings.as_deref().unwrap_or_default(),
     );
     let target = format!(
         "`{}`.`{}`",
@@ -856,6 +871,22 @@ mod tests {
 
     fn no_attempts() -> FillAttempts {
         FillAttempts::new(10, RETRY)
+    }
+
+    #[test]
+    fn native_forward_select_filters_slots_in_prewhere() {
+        assert_eq!(
+            native_forward_select(
+                "`default`.`transactions`",
+                "`slot`, `signature`",
+                SlotRange { start: 20, end: 27 },
+                " ORDER BY slot ASC LIMIT 1 BY signature",
+                " SETTINGS max_execution_time = 30",
+            ),
+            "SELECT `slot`, `signature` FROM `default`.`transactions` \
+             PREWHERE slot BETWEEN 20 AND 27 \
+             ORDER BY slot ASC LIMIT 1 BY signature SETTINGS max_execution_time = 30"
+        );
     }
 
     #[test]
