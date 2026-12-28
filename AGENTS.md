@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- Rust workspace (root `Cargo.toml`): `superbank-workspace`, `crates/superbank/` (ingestor), `crates/superbank-rpc/` (JSON-RPC server; bin: `superbank-rpc`), `crates/superbank-solparq/` (ClickHouse-to-Parquet archiver; `superbank-solparq` and `superbank-solparq-read` binaries), and `crates/superbank-verify/` (Proof-of-History validator).
+- Rust workspace (root `Cargo.toml`): `superbank-workspace`, `crates/superbank/` (ingestor), `crates/superbank-rpc/` (JSON-RPC server; bin: `superbank-rpc`), `crates/superbank-solparq/` (ClickHouse-to-Parquet archiver; `superbank-solparq` and `superbank-solparq-read` binaries), `crates/superbank-verify/` (Proof-of-History validator), and `crates/superbank-e2e/` (Blocks verification pack; bin: `blocks-e2e`).
 - ClickHouse DDL: `ddl/`
 - Load tests: `tests/k6/`
 - GitHub Pages site: `site/` (static, no build step): the architecture explorer (`index.html`, Three.js from a CDN) the configuration reference (`config.html`, data in `site/js/config-data/`) and the Alpenglow block lifecycle (`alpenglow.html`, whose code numbers `tests/site/alpenglow-model.test.mjs` re-reads from the Rust source), plus an Info page (`info.html`) listing the sources and versions behind them; their `node:test` checks live in `tests/site/`. The only generated file is `site/build-info.json` (gitignored), which the Pages workflow writes with `scripts/site/build-info.mjs`
