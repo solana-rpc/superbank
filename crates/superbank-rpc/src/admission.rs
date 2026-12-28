@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Request admission. The global limit bounds in-flight HTTP requests per route. The optional
-//! backend limit bounds JSON-RPC calls that read source ClickHouse, keyed on request class.
+//! backend limit bounds JSON-RPC calls that read source ClickHouse, keyed on request class. The
+//! optional old-data limit bounds the calls among them that read below a configured slot.
 
 pub(crate) mod deadline;
 pub(crate) mod get_block_queue;
@@ -123,15 +124,77 @@ impl BackendAdmission {
 
     async fn acquire(&self, operation: &'static str) -> Option<Arc<OwnedSemaphorePermit>> {
         let started = Instant::now();
+        let permit = self.wait().await;
+        let outcome = if permit.is_some() { "admitted" } else { "shed" };
+        metrics::backend_admission(operation, outcome, started.elapsed());
+        permit
+    }
+
+    async fn wait(&self) -> Option<Arc<OwnedSemaphorePermit>> {
         // `timeout` polls the acquire before the timer, so a zero wait is a try-acquire.
         let acquired =
             tokio::time::timeout(self.queue_timeout, self.semaphore.clone().acquire_owned()).await;
-        let permit = match acquired {
+        match acquired {
             Ok(Ok(permit)) => Some(Arc::new(permit)),
             Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
+    fn shed_error(&self, queue: &str) -> ProcessingError {
+        ProcessingError::Database {
+            context: format!("{queue} queue full after {:?}", self.queue_timeout),
+            source: Some(Box::new(BackendAdmissionShed)),
+        }
+    }
+}
+
+/// Limits JSON-RPC calls that read source ClickHouse below `before_slot`. The permit follows the
+/// rules of [`BackendAdmission`]: one per call, kept until the call and its reads finish.
+#[derive(Debug)]
+pub(crate) struct OldDataAdmission {
+    pool: BackendAdmission,
+    limit: usize,
+    before_slot: u64,
+}
+
+impl OldDataAdmission {
+    /// `None` when `limit` or `before_slot` is zero: no slot is old, or old reads are unlimited.
+    pub(crate) fn new(
+        limit: usize,
+        before_slot: u64,
+        queue_timeout: Duration,
+    ) -> Option<Arc<Self>> {
+        (limit > 0 && before_slot > 0).then(|| {
+            Arc::new(Self {
+                pool: BackendAdmission {
+                    semaphore: Arc::new(Semaphore::new(limit)),
+                    queue_timeout,
+                },
+                limit,
+                before_slot,
+            })
+        })
+    }
+
+    /// Permits held now, including those that abandoned reads still hold.
+    pub(crate) fn in_use(&self) -> usize {
+        self.limit
+            .saturating_sub(self.pool.semaphore.available_permits())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn semaphore(&self) -> &Arc<Semaphore> {
+        &self.pool.semaphore
+    }
+
+    async fn acquire(&self, operation: &'static str) -> Option<Arc<OwnedSemaphorePermit>> {
+        let started = Instant::now();
+        let permit = {
+            let _waiting = metrics::OldDataWaiter::enter();
+            self.pool.wait().await
         };
         let outcome = if permit.is_some() { "admitted" } else { "shed" };
-        metrics::backend_admission(operation, outcome, started.elapsed());
+        metrics::old_data_admission(operation, outcome, started.elapsed());
         permit
     }
 }
@@ -144,23 +207,28 @@ pub(crate) struct BackendAdmissionShed;
 /// One JSON-RPC call's backend admission, shared with the tasks the call spawns.
 #[derive(Debug)]
 pub(crate) struct BackendRequest {
-    admission: Arc<BackendAdmission>,
+    admission: Option<Arc<BackendAdmission>>,
     permit: OnceCell<Option<Arc<OwnedSemaphorePermit>>>,
+    old_data: Option<Arc<OldDataAdmission>>,
+    old_data_permit: OnceCell<Option<Arc<OwnedSemaphorePermit>>>,
 }
 
 tokio::task_local! {
     static BACKEND_REQUEST: Arc<BackendRequest>;
 }
 
-/// Runs one JSON-RPC call as its own backend admission unit; `None` leaves it unlimited.
+/// Runs one JSON-RPC call as its own admission unit; a `None` limit does not apply to it.
 pub(crate) async fn backend_request_scope<T>(
     admission: Option<Arc<BackendAdmission>>,
+    old_data: Option<Arc<OldDataAdmission>>,
     future: impl Future<Output = T>,
 ) -> T {
-    let request = admission.map(|admission| {
+    let request = (admission.is_some() || old_data.is_some()).then(|| {
         Arc::new(BackendRequest {
             admission,
             permit: OnceCell::new(),
+            old_data,
+            old_data_permit: OnceCell::new(),
         })
     });
     within_backend_request(request, future).await
@@ -189,20 +257,54 @@ pub(crate) async fn admit_backend(
     let Some(request) = current_backend_request() else {
         return Ok(None);
     };
+    let Some(admission) = request.admission.as_ref() else {
+        return Ok(None);
+    };
     let permit = request
         .permit
-        .get_or_init(|| request.admission.acquire(operation))
+        .get_or_init(|| admission.acquire(operation))
         .await;
     match permit {
         Some(permit) => Ok(Some(permit.clone())),
-        None => Err(ProcessingError::Database {
-            context: format!(
-                "backend admission queue full after {:?}",
-                request.admission.queue_timeout
-            ),
-            source: Some(Box::new(BackendAdmissionShed)),
-        }),
+        None => Err(admission.shed_error("backend admission")),
     }
+}
+
+/// The first slot that is not old, when the calling JSON-RPC call has an old-data limit.
+pub(crate) fn old_data_before_slot() -> Option<u64> {
+    Some(current_backend_request()?.old_data.as_ref()?.before_slot)
+}
+
+/// Admits the calling JSON-RPC call to old data once, if a read that can reach `lowest_slot`
+/// reads any. A shed call stays shed for old data only. Call it before taking any other
+/// ClickHouse permit, so a waiting call holds none that a read of recent data needs.
+pub(crate) async fn admit_old_data(
+    operation: &'static str,
+    lowest_slot: u64,
+) -> ProcessingResult<()> {
+    let Some(request) = current_backend_request() else {
+        return Ok(());
+    };
+    let Some(old_data) = request
+        .old_data
+        .as_ref()
+        .filter(|old_data| lowest_slot < old_data.before_slot)
+    else {
+        return Ok(());
+    };
+    match request
+        .old_data_permit
+        .get_or_init(|| old_data.acquire(operation))
+        .await
+    {
+        Some(_) => Ok(()),
+        None => Err(old_data.pool.shed_error("old-data admission")),
+    }
+}
+
+/// The calling JSON-RPC call's old-data permit, for a read guard to keep past the call.
+pub(crate) fn old_data_permit() -> Option<Arc<OwnedSemaphorePermit>> {
+    current_backend_request()?.old_data_permit.get()?.clone()
 }
 
 /// Whether `error` is a backend admission shed.

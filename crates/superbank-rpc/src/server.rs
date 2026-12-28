@@ -25,7 +25,7 @@ use tower_http::{
 use tracing::{info, warn};
 
 use crate::admission::get_block_queue::{GetBlockQueue, GetBlockQueueLimits};
-use crate::admission::{BackendAdmission, GlobalAdmissionLayer};
+use crate::admission::{BackendAdmission, GlobalAdmissionLayer, OldDataAdmission};
 use crate::block_response_cache::BlockResponseCache;
 use crate::clickhouse::{
     ClickHouseClient, ClickHouseClientOptions, InflationRewardQueryLimits, QueryCacheConfig,
@@ -302,6 +302,55 @@ fn backend_admission(args: &RpcConfig) -> Option<Arc<BackendAdmission>> {
     Some(admission)
 }
 
+fn old_data_admission(args: &RpcConfig) -> RpcResult<Option<Arc<OldDataAdmission>>> {
+    let limit = args.rpc_old_data_concurrency_limit;
+    let before_slot = args.rpc_old_data_before_slot;
+    if (limit == 0) != (before_slot == 0) {
+        return Err(RpcError::Config(
+            "RPC_OLD_DATA_CONCURRENCY_LIMIT and RPC_OLD_DATA_BEFORE_SLOT must be set together"
+                .to_string(),
+        ));
+    }
+    let queue_timeout = Duration::from_millis(args.rpc_old_data_queue_timeout_ms);
+    let Some(admission) = OldDataAdmission::new(limit, before_slot, queue_timeout) else {
+        return Ok(None);
+    };
+    info!(
+        limit,
+        before_slot,
+        queue_timeout_ms = args.rpc_old_data_queue_timeout_ms,
+        "JSON-RPC old-data admission enabled"
+    );
+    // A getBlock call reads metadata and transactions on two HTTP permits at once.
+    if limit.saturating_mul(2) >= args.clickhouse_http_max_concurrency {
+        warn!(
+            rpc_old_data_concurrency_limit = limit,
+            clickhouse_http_max_concurrency = args.clickhouse_http_max_concurrency,
+            "RPC_OLD_DATA_CONCURRENCY_LIMIT should stay below half of the ClickHouse HTTP query limit so reads of recent data keep permits"
+        );
+    }
+    if args.rpc_backend_concurrency_limit > 0 && limit >= args.rpc_backend_concurrency_limit {
+        warn!(
+            rpc_old_data_concurrency_limit = limit,
+            rpc_backend_concurrency_limit = args.rpc_backend_concurrency_limit,
+            "RPC_OLD_DATA_CONCURRENCY_LIMIT should stay below RPC_BACKEND_CONCURRENCY_LIMIT so reads of recent data keep permits"
+        );
+    }
+    if args.rpc_old_data_queue_timeout_ms >= args.clickhouse_query_timeout_ms {
+        warn!(
+            rpc_old_data_queue_timeout_ms = args.rpc_old_data_queue_timeout_ms,
+            clickhouse_query_timeout_ms = args.clickhouse_query_timeout_ms,
+            "RPC_OLD_DATA_QUEUE_TIMEOUT_MS should remain below CLICKHOUSE_QUERY_TIMEOUT_MS"
+        );
+    }
+    if args.clickhouse_gsfa_inline_cursor || args.clickhouse_get_transaction_single_round_trip {
+        warn!(
+            "RPC_OLD_DATA_CONCURRENCY_LIMIT turns off CLICKHOUSE_GSFA_INLINE_CURSOR and CLICKHOUSE_GET_TRANSACTION_SINGLE_ROUND_TRIP: their combined queries hide the slot that classifies a read"
+        );
+    }
+    Ok(Some(admission))
+}
+
 fn get_block_queue(args: &RpcConfig) -> RpcResult<GetBlockQueue> {
     let limits = GetBlockQueueLimits {
         max_pending: args.get_block_queue_max_pending,
@@ -364,6 +413,7 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
     validate_query_resource_limits(&args)?;
     let hydration = hydration_admission(&args)?;
     let get_block_queue = get_block_queue(&args)?;
+    let old_data_admission = old_data_admission(&args)?;
 
     if args.get_inflation_reward_max_addresses == 0 {
         warn!("getInflationReward address admission limit is disabled");
@@ -472,8 +522,9 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
         );
     }
 
-    clickhouse
-        .set_get_transaction_single_round_trip(args.clickhouse_get_transaction_single_round_trip);
+    clickhouse.set_get_transaction_single_round_trip(
+        args.clickhouse_get_transaction_single_round_trip && old_data_admission.is_none(),
+    );
     clickhouse.set_latest_slot_hint(args.clickhouse_latest_slot_hint);
     clickhouse.set_transactions_for_address_position_tokens(
         args.clickhouse_transactions_for_address_position_tokens,
@@ -490,8 +541,13 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
     clickhouse.set_transactions_for_address_block_time_slot_bounds_min_slot(
         args.clickhouse_transactions_for_address_block_time_slot_bounds_min_slot,
     );
-    clickhouse.set_gsfa_inline_cursor(args.clickhouse_gsfa_inline_cursor);
+    clickhouse
+        .set_gsfa_inline_cursor(args.clickhouse_gsfa_inline_cursor && old_data_admission.is_none());
     clickhouse.set_backend_admission(backend_admission(&args));
+    if let Some(admission) = old_data_admission.as_ref() {
+        metrics::watch_old_data_admission(admission.clone());
+    }
+    clickhouse.set_old_data_admission(old_data_admission);
     clickhouse.set_signatures_owner_shard_routing(
         args.clickhouse_signatures_owner_shard_routing,
         &args.clickhouse_cluster,
@@ -1500,6 +1556,21 @@ mod tests {
         assert!(super::validate_query_resource_limits(&cfg).is_err());
         cfg.get_signature_statuses_max_threads = 1;
         assert!(super::validate_query_resource_limits(&cfg).is_ok());
+    }
+
+    #[test]
+    fn old_data_limit_and_boundary_must_be_set_together() {
+        use clap::Parser;
+
+        let _env_lock = crate::config::ENV_TEST_LOCK.lock().expect("env lock");
+        let mut cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert!(super::old_data_admission(&cfg).unwrap().is_none());
+        cfg.rpc_old_data_concurrency_limit = 4;
+        assert!(super::old_data_admission(&cfg).is_err());
+        cfg.rpc_old_data_before_slot = 1_000;
+        assert!(super::old_data_admission(&cfg).unwrap().is_some());
+        cfg.rpc_old_data_concurrency_limit = 0;
+        assert!(super::old_data_admission(&cfg).is_err());
     }
 
     #[test]

@@ -1769,6 +1769,8 @@ impl ClickHouseClient {
     }
 
     pub async fn get_first_available_block(&self) -> ProcessingResult<(Option<u64>, QueryTimings)> {
+        // `minOrNull` reads every partition, the oldest included.
+        self.admit_old_data("get_first_available_block", 0).await?;
         self.with_http_query_timeout("get_first_available_block", async {
             #[derive(Deserialize, clickhouse::Row)]
             struct MinSlotRow {
@@ -1812,6 +1814,8 @@ impl ClickHouseClient {
     }
 
     pub async fn minimum_ledger_slot(&self) -> ProcessingResult<(Option<u64>, QueryTimings)> {
+        // `minOrNull` reads every partition, the oldest included.
+        self.admit_old_data("minimum_ledger_slot", 0).await?;
         self.with_http_query_timeout("minimum_ledger_slot", async {
             #[derive(Deserialize, clickhouse::Row)]
             struct MinSlotRow {
@@ -1925,6 +1929,8 @@ impl ClickHouseClient {
         start_slot: u64,
         end_slot: u64,
     ) -> ProcessingResult<(Vec<u64>, QueryTimings)> {
+        self.admit_old_data("get_block_slots_by_range", start_slot)
+            .await?;
         self.with_http_query_timeout("get_block_slots_by_range", async {
             let start_bucket = start_slot / SLOT_SHARD_DIVISOR;
             let end_bucket = end_slot / SLOT_SHARD_DIVISOR;
@@ -2017,6 +2023,7 @@ impl ClickHouseClient {
         query_timeout: std::time::Duration,
     ) -> ProcessingResult<InflationRewardLookup> {
         const OPERATION: &str = "get_inflation_rewards_for_epoch";
+        self.admit_old_data(OPERATION, start_slot).await?;
 
         let mut deduped_addresses = Vec::with_capacity(addresses.len());
         let mut seen = HashSet::with_capacity(addresses.len());
@@ -2799,6 +2806,7 @@ impl ClickHouseClient {
         &self,
         slot: u64,
     ) -> ProcessingResult<(Option<Option<i64>>, QueryTimings)> {
+        self.admit_old_data("get_block_time_by_slot", slot).await?;
         self.with_http_query_timeout("get_block_time_by_slot", async {
             #[derive(Deserialize, clickhouse::Row)]
             struct BlockTimeRow {
@@ -2961,6 +2969,8 @@ impl ClickHouseClient {
         &self,
         slot: u64,
     ) -> ProcessingResult<(Option<([u8; 32], Option<u64>)>, QueryTimings)> {
+        self.admit_old_data("get_blockhash_height_by_slot", slot)
+            .await?;
         self.with_http_query_timeout("get_blockhash_height_by_slot", async {
             let (mut row_opt, timings, used_local) = if self.scope_shard_direct()
                 && self.transport_http()
@@ -3078,6 +3088,8 @@ impl ClickHouseClient {
         slot: u64,
         include_rewards: bool,
     ) -> ProcessingResult<(Option<BlockMetadataRecord>, QueryTimings)> {
+        self.admit_old_data("get_block_metadata_by_slot", slot)
+            .await?;
         self.with_http_query_timeout("get_block_metadata_by_slot", async {
             let (mut metadata_opt, mut timings, used_local) = if self.scope_shard_direct()
                 && let (Some(topology), Some(local_table)) =
@@ -3187,6 +3199,8 @@ impl ClickHouseClient {
         &self,
         slot: u64,
     ) -> ProcessingResult<(Vec<String>, QueryTimings)> {
+        self.admit_old_data("get_block_signatures_by_slot", slot)
+            .await?;
         self.with_http_query_timeout("get_block_signatures_by_slot", async {
             let projection = BlockTransactionProjection::Signatures;
             let (mut signatures, mut timings, used_local) = if self.scope_shard_direct()
@@ -3279,6 +3293,8 @@ impl ClickHouseClient {
         &self,
         slot: u64,
     ) -> ProcessingResult<(Vec<StoredAccountsTransactionRecord>, QueryTimings)> {
+        self.admit_old_data("get_block_accounts_by_slot", slot)
+            .await?;
         self.with_http_query_timeout("get_block_accounts_by_slot", async {
             let projection = BlockTransactionProjection::Accounts;
             let (mut records, mut timings, used_local) = if self.scope_shard_direct()
@@ -3371,6 +3387,8 @@ impl ClickHouseClient {
         &self,
         slot: u64,
     ) -> ProcessingResult<(Vec<StoredTransactionRecord>, QueryTimings)> {
+        self.admit_old_data("get_block_full_transactions_by_slot", slot)
+            .await?;
         self.with_http_query_timeout("get_block_full_transactions_by_slot", async {
             let projection = BlockTransactionProjection::Full;
             let (mut records, mut timings, used_local) = if self.scope_shard_direct()

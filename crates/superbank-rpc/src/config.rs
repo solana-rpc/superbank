@@ -90,6 +90,19 @@ pub struct RpcConfig {
     #[arg(long, env = "RPC_BACKEND_QUEUE_TIMEOUT_MS", default_value_t = 250)]
     pub(crate) rpc_backend_queue_timeout_ms: u64,
 
+    /// Maximum JSON-RPC calls reading old data from source ClickHouse at once; zero disables
+    /// the limit.
+    #[arg(long, env = "RPC_OLD_DATA_CONCURRENCY_LIMIT", default_value_t = 0)]
+    pub(crate) rpc_old_data_concurrency_limit: usize,
+
+    /// Slots below this one are old data; required with RPC_OLD_DATA_CONCURRENCY_LIMIT.
+    #[arg(long, env = "RPC_OLD_DATA_BEFORE_SLOT", default_value_t = 0)]
+    pub(crate) rpc_old_data_before_slot: u64,
+
+    /// Longest wait for an old-data permit before the read is shed (milliseconds).
+    #[arg(long, env = "RPC_OLD_DATA_QUEUE_TIMEOUT_MS", default_value_t = 250)]
+    pub(crate) rpc_old_data_queue_timeout_ms: u64,
+
     /// Maximum getBlock builds that load or hold a payload while they wait for a hydration
     /// permit; zero disables the limit.
     #[arg(long, env = "GET_BLOCK_QUEUE_MAX_PENDING", default_value_t = 0)]
@@ -1645,6 +1658,22 @@ mod config_tests {
         let cfg = RpcConfig::parse_from(["superbank-rpc", "--rpc-backend-queue-timeout-ms", "50"]);
         assert_eq!(cfg.rpc_backend_concurrency_limit, 64);
         assert_eq!(cfg.rpc_backend_queue_timeout_ms, 50);
+    }
+
+    #[test]
+    fn old_data_admission_defaults_leave_it_off() {
+        let _guard = ENV_LOCK.lock().expect("env lock");
+        let cfg = RpcConfig::parse_from(["superbank-rpc"]);
+        assert_eq!(cfg.rpc_old_data_concurrency_limit, 0);
+        assert_eq!(cfg.rpc_old_data_before_slot, 0);
+        assert_eq!(cfg.rpc_old_data_queue_timeout_ms, 250);
+
+        let _limit = EnvVarGuard::set("RPC_OLD_DATA_CONCURRENCY_LIMIT", "4");
+        let _slot = EnvVarGuard::set("RPC_OLD_DATA_BEFORE_SLOT", "1000");
+        let cfg = RpcConfig::parse_from(["superbank-rpc", "--rpc-old-data-queue-timeout-ms", "50"]);
+        assert_eq!(cfg.rpc_old_data_concurrency_limit, 4);
+        assert_eq!(cfg.rpc_old_data_before_slot, 1000);
+        assert_eq!(cfg.rpc_old_data_queue_timeout_ms, 50);
     }
 
     #[test]

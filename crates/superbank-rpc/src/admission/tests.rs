@@ -105,7 +105,7 @@ async fn defaults_leave_backend_reads_unlimited() {
     assert!(BackendAdmission::new(0, QUEUE_TIMEOUT).is_none());
     assert!(source_client(None).backend_admission.is_none());
     assert!(admit_backend("op").await.unwrap().is_none());
-    let inside = backend_request_scope(None, async {
+    let inside = backend_request_scope(None, None, async {
         assert!(current_backend_request().is_none());
         admit_backend("op").await
     })
@@ -115,6 +115,7 @@ async fn defaults_leave_backend_reads_unlimited() {
     let client = source_client(None);
     let leases = backend_request_scope(
         client.backend_admission.clone(),
+        None,
         client.with_operation_timeout("op", async { Ok(read_admission::current().len()) }),
     )
     .await;
@@ -124,7 +125,7 @@ async fn defaults_leave_backend_reads_unlimited() {
 #[tokio::test]
 async fn a_call_takes_one_permit_and_shares_it() {
     let admission = BackendAdmission::new(1, Duration::ZERO).unwrap();
-    let (first, second, child) = backend_request_scope(Some(admission.clone()), async {
+    let (first, second, child) = backend_request_scope(Some(admission.clone()), None, async {
         let first = admit_backend("op").await.unwrap().unwrap();
         let second = admit_backend("op").await.unwrap().unwrap();
         // A zero queue timeout sheds any second acquisition, so the child must share.
@@ -149,7 +150,7 @@ async fn a_call_takes_one_permit_and_shares_it() {
 async fn saturated_admission_sheds_after_the_queue_timeout() {
     let admission = BackendAdmission::new(1, QUEUE_TIMEOUT).unwrap();
     let _held = admission.semaphore().clone().acquire_owned().await.unwrap();
-    let (shed, again) = backend_request_scope(Some(admission.clone()), async {
+    let (shed, again) = backend_request_scope(Some(admission.clone()), None, async {
         let started = Instant::now();
         let shed = admit_backend("op").await.unwrap_err();
         assert!(started.elapsed() >= QUEUE_TIMEOUT);
@@ -175,6 +176,7 @@ async fn primary_operations_admit_once_and_nest() {
     let client = source_client(Some(admission.clone()));
     let nested = backend_request_scope(
         client.backend_admission.clone(),
+        None,
         client.with_operation_timeout("outer", async {
             assert!(holds(&read_admission::current(), &admission));
             client
@@ -205,6 +207,7 @@ async fn saturated_primary_operation_fails_with_the_shed_error() {
     let started = Instant::now();
     let error = backend_request_scope(
         client.backend_admission.clone(),
+        None,
         client.with_operation_timeout("op", async {
             ran.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -225,8 +228,45 @@ async fn non_primary_lanes_are_never_admitted() {
     client.read_endpoint = client.read_endpoint.background(1);
     backend_request_scope(
         Some(admission),
+        None,
         client.with_operation_timeout("local", async { Ok(()) }),
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn old_data_limit_works_without_a_backend_limit_and_only_below_the_boundary() {
+    assert!(OldDataAdmission::new(0, 100, QUEUE_TIMEOUT).is_none());
+    assert!(OldDataAdmission::new(1, 0, QUEUE_TIMEOUT).is_none());
+    let old_data = OldDataAdmission::new(1, 100, QUEUE_TIMEOUT).unwrap();
+    let held = backend_request_scope(None, Some(old_data.clone()), async {
+        assert!(admit_backend("op").await.unwrap().is_none());
+        admit_old_data("op", 100).await.unwrap();
+        assert!(old_data_permit().is_none());
+        assert_eq!(old_data.in_use(), 0);
+        admit_old_data("op", 99).await.unwrap();
+        admit_old_data("op", 0).await.unwrap();
+        assert_eq!(old_data.in_use(), 1, "a call takes one permit");
+        old_data_permit()
+    })
+    .await;
+    assert_eq!(old_data.in_use(), 1, "a read guard keeps the permit");
+
+    backend_request_scope(None, Some(old_data.clone()), async {
+        let started = Instant::now();
+        let shed = admit_old_data("op", 99).await.unwrap_err();
+        assert!(started.elapsed() >= QUEUE_TIMEOUT);
+        assert!(is_backend_shed(&shed), "{shed}");
+        admit_old_data("op", 100)
+            .await
+            .expect("recent data still reads");
+        drop(held);
+        assert!(admit_old_data("op", 99).await.is_err(), "stays shed");
+    })
+    .await;
+    assert_eq!(old_data.in_use(), 0);
+    // Outside a JSON-RPC call the limit does not apply.
+    admit_old_data("op", 0).await.unwrap();
+    assert!(old_data_before_slot().is_none());
 }
