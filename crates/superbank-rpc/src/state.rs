@@ -40,6 +40,8 @@ pub(crate) struct MetricsHeaderCaptureConfig {
 }
 
 pub(crate) struct AppState {
+    #[cfg(feature = "recent-prioritization-fees")]
+    pub(crate) recent_prioritization_fees_enabled: bool,
     pub(crate) ag_genesis_cert: crate::ag_genesis_cert::AgGenesisCertSource,
     pub(crate) clickhouse: ClickHouseClient,
     pub(crate) rpc_parameter_filters: RpcParameterFilterSet,

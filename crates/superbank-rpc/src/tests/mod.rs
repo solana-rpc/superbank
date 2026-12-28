@@ -182,6 +182,8 @@ fn test_state_with_token_owner_activity_available(available: bool) -> Arc<AppSta
     clickhouse.set_token_owner_activity_available_for_tests(available);
 
     Arc::new(AppState {
+        #[cfg(feature = "recent-prioritization-fees")]
+        recent_prioritization_fees_enabled: false,
         ag_genesis_cert: Default::default(),
         clickhouse,
         rpc_parameter_filters: Default::default(),
@@ -299,6 +301,8 @@ pub(crate) fn test_state_with_clickhouse_url(clickhouse_url: &str) -> Arc<AppSta
     clickhouse.set_token_owner_activity_available_for_tests(true);
 
     Arc::new(AppState {
+        #[cfg(feature = "recent-prioritization-fees")]
+        recent_prioritization_fees_enabled: false,
         ag_genesis_cert: Default::default(),
         clickhouse,
         rpc_parameter_filters: Default::default(),
@@ -370,6 +374,8 @@ async fn test_state_with_clickhouse_cached_signature_slot(
         .await;
 
     Arc::new(AppState {
+        #[cfg(feature = "recent-prioritization-fees")]
+        recent_prioritization_fees_enabled: false,
         ag_genesis_cert: Default::default(),
         clickhouse,
         rpc_parameter_filters: Default::default(),
@@ -433,6 +439,8 @@ fn test_state_with_head_cache(head_cache: Arc<HeadCache>) -> Arc<AppState> {
     clickhouse.set_token_owner_activity_available_for_tests(true);
 
     Arc::new(AppState {
+        #[cfg(feature = "recent-prioritization-fees")]
+        recent_prioritization_fees_enabled: false,
         ag_genesis_cert: Default::default(),
         clickhouse,
         rpc_parameter_filters: Default::default(),
@@ -497,6 +505,8 @@ fn test_state_with_head_cache_and_clickhouse_url(
     clickhouse.set_token_owner_activity_available_for_tests(true);
 
     Arc::new(AppState {
+        #[cfg(feature = "recent-prioritization-fees")]
+        recent_prioritization_fees_enabled: false,
         ag_genesis_cert: Default::default(),
         clickhouse,
         rpc_parameter_filters: Default::default(),
@@ -568,6 +578,8 @@ async fn test_state_with_head_cache_and_cached_signature_slot(
         .await;
 
     Arc::new(AppState {
+        #[cfg(feature = "recent-prioritization-fees")]
+        recent_prioritization_fees_enabled: false,
         ag_genesis_cert: Default::default(),
         clickhouse,
         rpc_parameter_filters: Default::default(),
@@ -9003,4 +9015,89 @@ async fn get_transaction_primary_cache_clickhouse_round_trip() {
         );
     }
     execute(&http, &url, format!("DROP DATABASE {database}")).await;
+}
+
+#[tokio::test]
+async fn recent_fees_method_is_disabled_by_default() {
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"getRecentPrioritizationFees"});
+    let response =
+        parse_json_value_response(handle_json_rpc_value(test_state(), &request).await).await;
+    assert_eq!(response["error"]["code"], -32601);
+}
+
+#[cfg(feature = "recent-prioritization-fees")]
+#[tokio::test]
+async fn recent_fees_from_synthetic_confirmed_stream_through_rpc() {
+    let head = Arc::new(HeadCache::new(32, 64).with_fees(true));
+    let _session =
+        crate::head_cache::dragonsmouth::tests::replay_fee_fixture(&head, 6000, false).await;
+    let observed = head
+        .recent_fees(&[], 5000)
+        .expect("identified and fresh confirmed bank");
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].prioritization_fee, 100);
+    let mut state = test_state_with_head_cache(head);
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .recent_prioritization_fees_enabled = true;
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"getRecentPrioritizationFees","params":[[],{"percentile":5000}]});
+    let response = parse_json_value_response(handle_json_rpc_value(state, &request).await).await;
+    assert_eq!(
+        response["result"],
+        json!([{"slot":12,"prioritizationFee":100}])
+    );
+}
+
+#[cfg(feature = "recent-prioritization-fees")]
+#[tokio::test]
+async fn recent_fees_invalid_params_precede_availability() {
+    let mut state = test_state();
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .recent_prioritization_fees_enabled = true;
+    for params in [
+        json!({"percentile": 5000}),
+        json!([[],{"percentile":10001}]),
+        json!([["?"]]),
+        json!([[], null, 0]),
+    ] {
+        let request =
+            json!({"jsonrpc":"2.0","id":7,"method":"getRecentPrioritizationFees","params":params});
+        let response =
+            parse_json_value_response(handle_json_rpc_value(state.clone(), &request).await).await;
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["error"]["code"], -32602);
+    }
+}
+
+#[cfg(feature = "recent-prioritization-fees")]
+#[tokio::test]
+async fn recent_fees_health_empty_stale_disconnect_and_recovery() {
+    use crate::head_cache::dragonsmouth::tests::replay_fee_fixture;
+    let head = Arc::new(HeadCache::new(32, 64).with_fees(true));
+    let mut state = test_state_with_head_cache(head.clone());
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .recent_prioritization_fees_enabled = true;
+    let rpc = || async {
+        let request = json!({"jsonrpc":"2.0","id":2,"method":"getRecentPrioritizationFees"});
+        parse_json_value_response(handle_json_rpc_value(state.clone(), &request).await).await
+    };
+    let unavailable = json!({"code":-32005, "message":"Recent prioritization fee data unavailable","data":{"numSlotsBehind":null}});
+    assert_eq!(rpc().await["error"], unavailable);
+    let legacy = replay_fee_fixture(&head, 6000, true).await;
+    assert_eq!(rpc().await["error"], unavailable);
+    drop(legacy);
+    let empty = replay_fee_fixture(&head, 0, false).await;
+    assert_eq!(rpc().await["result"], json!([]));
+    drop(empty);
+    assert_eq!(rpc().await["error"], unavailable);
+    let populated = replay_fee_fixture(&head, 6000, false).await;
+    let expected = json!([{"slot":12,"prioritizationFee":100}]);
+    assert_eq!(rpc().await["result"], expected);
+    tokio::time::sleep(crate::head_cache::coverage::TIP_MAX_AGE + Duration::from_millis(2)).await;
+    assert_eq!(rpc().await["error"], unavailable);
+    drop(populated);
+    let _recovered = replay_fee_fixture(&head, 6000, false).await;
+    assert_eq!(rpc().await["result"], expected);
 }

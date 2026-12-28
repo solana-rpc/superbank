@@ -29,7 +29,7 @@ use crate::admission::get_block_queue::{self, GetBlockOverload, PendingGetBlock,
 use crate::block_response_cache::BlockResponseCacheKey;
 use crate::clickhouse::{
     BlockFooterRecord, InflationRewardAnswer, InflationRewardLookupOutcome, InflationRewardRecord,
-    QueryTimings, StoredBlockPayload, StoredBlockRecord,
+    QueryTimings, StoredBlockPayload, StoredBlockRecord, inflation_epoch_slot_bounds,
 };
 use crate::handlers::{
     RouteMetric,
@@ -60,8 +60,9 @@ use crate::recent_block_responses::{
     Caller, PrebuildShape, RecentAccess, RecentBlockKey, RecentBuildError,
 };
 use crate::rpc::{
-    json_rpc_error_response, json_rpc_internal_error_response, json_rpc_node_unhealthy_response,
-    json_rpc_null_response, json_rpc_success_response, json_rpc_success_response_from_result_bytes,
+    json_rpc_epoch_out_of_range_response, json_rpc_error_response,
+    json_rpc_internal_error_response, json_rpc_node_unhealthy_response, json_rpc_null_response,
+    json_rpc_success_response, json_rpc_success_response_from_result_bytes,
 };
 use crate::state::{AppState, LatestSlotSource};
 use crate::util::add_downstream_header;
@@ -2976,6 +2977,15 @@ pub(crate) async fn handle_get_inflation_reward(
             "Only confirmed or finalized commitments are supported",
             Some(json!({ "requestedCommitment": commitment.commitment })),
         ));
+    }
+
+    // An empty address list has an empty answer for any epoch.
+    if let Some(epoch) = config.epoch
+        && !requested_pubkeys.is_empty()
+        && inflation_epoch_slot_bounds(epoch, &state.epoch_schedule).is_none()
+    {
+        route.invalid_params();
+        return Ok(json_rpc_epoch_out_of_range_response(id));
     }
 
     let needs_context_slot = config.min_context_slot.is_some() || config.epoch.is_none();

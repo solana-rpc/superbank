@@ -540,8 +540,11 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
             let retain_slots = args.head_cache_retain_slots.max(1);
             let max_per_address = args.head_cache_max_per_address;
 
+            let cache = HeadCache::new(retain_slots, max_per_address);
+            #[cfg(feature = "recent-prioritization-fees")]
+            let cache = cache.with_fees(args.recent_prioritization_fees_enabled);
             let cache = Arc::new(
-                HeadCache::new(retain_slots, max_per_address)
+                cache
                     .with_explicit_end_clamp(args.get_blocks_clamp_to_head_tip)
                     .with_commitment_wait(
                         Duration::from_millis(args.head_cache_commitment_wait_ms),
@@ -601,6 +604,8 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
 
     metrics::watch_hydration_permits(hydration.clone());
     let state = Arc::new(AppState {
+        #[cfg(feature = "recent-prioritization-fees")]
+        recent_prioritization_fees_enabled: args.recent_prioritization_fees_enabled,
         ag_genesis_cert,
         clickhouse,
         rpc_parameter_filters,

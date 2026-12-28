@@ -7,6 +7,8 @@ pub(crate) mod ag_genesis_cert;
 mod block_ranges;
 pub(crate) mod blocks;
 pub(crate) mod encoding;
+#[cfg(feature = "recent-prioritization-fees")]
+mod prioritization_fees;
 pub(crate) mod signatures;
 pub(crate) mod transactions;
 pub(crate) mod types;
@@ -34,7 +36,7 @@ use crate::metrics;
 use crate::rpc::{
     JSON_RPC_REQUEST_TIMEOUT_CODE, JSON_RPC_REQUEST_TIMEOUT_MESSAGE, JsonRpcHttp503,
     JsonRpcInboundRequest, JsonRpcRequest, is_http_503_eligible_json_rpc_error,
-    json_rpc_error_response,
+    json_rpc_error_response, with_http_503_marker,
 };
 use crate::state::AppState;
 use crate::util::{add_superbank_response_metrics_headers, extract_downstream_timings};
@@ -687,8 +689,16 @@ fn metrics_method_label(method: &str) -> &'static str {
         "getFirstAvailableBlock" => "getFirstAvailableBlock",
         "minimumLedgerSlot" => "minimumLedgerSlot",
         "getTransaction" => "getTransaction",
-        _ => METRICS_UNKNOWN_METHOD,
+        _ => optional_method_label(method),
     }
+}
+
+fn optional_method_label(_method: &str) -> &'static str {
+    #[cfg(feature = "recent-prioritization-fees")]
+    if _method == "getRecentPrioritizationFees" {
+        return "getRecentPrioritizationFees";
+    }
+    METRICS_UNKNOWN_METHOD
 }
 
 #[derive(Debug)]
@@ -716,26 +726,56 @@ struct RequestParseError {
     message: &'static str,
 }
 
-type BatchItemResponse = Value;
+/// A batch entry's response and whether it makes the whole batch HTTP 503 under
+/// `--emit-http-errors`. The entry's own marker decides; an unmarked entry is judged by its body.
+struct BatchItemResponse {
+    value: Value,
+    http_503: bool,
+}
+
+impl BatchItemResponse {
+    fn new(value: Value, marker: Option<JsonRpcHttp503>) -> Self {
+        let http_503 = marker.map_or_else(
+            || json_rpc_response_item_has_http_503_error(&value),
+            |JsonRpcHttp503(eligible)| eligible,
+        );
+        Self { value, http_503 }
+    }
+}
+
 type BatchItemTaskResult = Result<BatchItemResponse, StatusCode>;
 type BatchTaskOutput = (usize, Value, BatchItemTaskResult);
 
-fn parse_json_rpc_request(value: Value) -> Result<NormalizedJsonRpcRequest, RequestParseError> {
+fn named_params_error(value: &Value, _state: &AppState) -> Option<&'static str> {
+    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || !value.get("params").is_some_and(Value::is_object)
+    {
+        return None;
+    }
+    match value.get("method").and_then(Value::as_str) {
+        Some("getAgGenesisCert") => Some("Invalid params: expected no parameters"),
+        #[cfg(feature = "recent-prioritization-fees")]
+        Some("getRecentPrioritizationFees") if _state.recent_prioritization_fees_enabled => {
+            Some("`params` should be an array")
+        }
+        _ => None,
+    }
+}
+
+fn parse_json_rpc_request(
+    value: Value,
+    state: &AppState,
+) -> Result<NormalizedJsonRpcRequest, RequestParseError> {
     let request_id = value
         .as_object()
         .and_then(|object| object.get("id").cloned())
         .unwrap_or(Value::Null);
 
-    // Agave's no-parameter method rejects named params as invalid params.
-    // Keep the existing request parsing behavior for all historical methods.
-    if value.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
-        && value.get("method").and_then(Value::as_str) == Some("getAgGenesisCert")
-        && value.get("params").is_some_and(Value::is_object)
-    {
+    if let Some(message) = named_params_error(&value, state) {
         return Err(RequestParseError {
             id: request_id,
             code: -32602,
-            message: "Invalid params: expected no parameters",
+            message,
         });
     }
 
@@ -852,7 +892,7 @@ async fn promote_http_status_for_json_rpc_errors(
     promote_http_status_by_scanning_body(response).await
 }
 
-/// Fallback for responses the builders did not mark, such as batch arrays.
+/// Fallback for responses without a marker.
 async fn promote_http_status_by_scanning_body(response: Response) -> Response {
     let (mut parts, body) = response.into_parts();
     let bytes = match to_bytes(body, usize::MAX).await {
@@ -946,6 +986,19 @@ async fn response_to_json_value(response: Response) -> Result<Value, StatusCode>
         return Err(status);
     }
     Ok(value)
+}
+
+fn optional_method(
+    _state: &AppState,
+    method: &str,
+    id: Value,
+    _params: Option<Vec<Value>>,
+) -> Response {
+    #[cfg(feature = "recent-prioritization-fees")]
+    if method == "getRecentPrioritizationFees" && _state.recent_prioritization_fees_enabled {
+        return prioritization_fees::handle(_state, id, _params);
+    }
+    json_rpc_error_response(id, -32601, format!("Method not found: {method}"), None)
 }
 
 async fn dispatch_json_rpc_request(
@@ -1071,12 +1124,7 @@ async fn dispatch_json_rpc_request(
             "getTransaction" => {
                 transactions::handle_get_transaction(state, id_for_dispatch, params).await
             }
-            _ => Ok(json_rpc_error_response(
-                id_for_dispatch,
-                -32601,
-                format!("Method not found: {method_str}"),
-                None,
-            )),
+            _ => Ok(optional_method(&state, method_str, id_for_dispatch, params)),
         }
     });
     let dispatch =
@@ -1233,7 +1281,7 @@ async fn handle_single_request(
     request_metric_labels: metrics::RequestHeaderMetricLabels,
     request_value: Value,
 ) -> Result<Response, StatusCode> {
-    let request = match parse_json_rpc_request(request_value) {
+    let request = match parse_json_rpc_request(request_value, &state) {
         Ok(request) => request,
         Err(err) => {
             return Ok(json_rpc_error_response(err.id, err.code, err.message, None));
@@ -1282,18 +1330,19 @@ async fn execute_batch_requests(
     let mut join_set: JoinSet<BatchTaskOutput> = JoinSet::new();
 
     for (idx, request_value) in requests.into_iter().enumerate() {
-        match parse_json_rpc_request(request_value) {
+        match parse_json_rpc_request(request_value, &state) {
             Ok(request) => {
                 if state
                     .rpc_parameter_filters
                     .matches(&request.method, request.params.as_deref())
                 {
                     observe_parameter_filter_match(&request.method);
-                    responses[idx] = Some(parameter_filter_response_value(
+                    let value = parameter_filter_response_value(
                         request.id.unwrap_or(Value::Null),
                         request.method,
                         request.params.unwrap_or_default(),
-                    ));
+                    );
+                    responses[idx] = Some(BatchItemResponse::new(value, None));
                     continue;
                 }
 
@@ -1327,12 +1376,16 @@ async fn execute_batch_requests(
                         Ok(response) => response,
                         Err(status) => return (idx, response_id, Err(status)),
                     };
-                    let parsed = response_to_json_value(response).await;
+                    let marker = response.extensions().get::<JsonRpcHttp503>().copied();
+                    let parsed = response_to_json_value(response)
+                        .await
+                        .map(|value| BatchItemResponse::new(value, marker));
                     (idx, response_id, parsed)
                 });
             }
             Err(err) => {
-                responses[idx] = Some(json_rpc_error_value(err.id, err.code, err.message, None));
+                let value = json_rpc_error_value(err.id, err.code, err.message, None);
+                responses[idx] = Some(BatchItemResponse::new(value, None));
             }
         }
     }
@@ -1347,12 +1400,8 @@ async fn execute_batch_requests(
                     status = status.as_u16(),
                     "Batch item returned invalid JSON-RPC response"
                 );
-                responses[idx] = Some(json_rpc_error_value(
-                    response_id,
-                    -32603,
-                    "Internal error",
-                    None,
-                ));
+                let value = json_rpc_error_value(response_id, -32603, "Internal error", None);
+                responses[idx] = Some(BatchItemResponse::new(value, None));
             }
             Err(err) => {
                 error!("Batch item task failed: {err}");
@@ -1367,11 +1416,14 @@ async fn execute_batch_requests(
     }
 
     let mut response_values = Vec::with_capacity(batch_len);
-    for value in responses.into_iter().flatten() {
-        response_values.push(value);
+    let mut http_503 = false;
+    for item in responses.into_iter().flatten() {
+        http_503 |= item.http_503;
+        response_values.push(item.value);
     }
 
-    Ok(Json(Value::Array(response_values)).into_response())
+    let response = Json(Value::Array(response_values)).into_response();
+    Ok(with_http_503_marker(response, http_503))
 }
 
 async fn handle_batch_request(

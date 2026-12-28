@@ -350,7 +350,7 @@ CLICKHOUSE_BLOCKS_METADATA_TABLE=default.blocks_metadata \
 ./target/release/superbank-rpc
 ```
 
-By default, all JSON-RPC responses use HTTP `200 OK` — including error bodies. To return HTTP `503 Service Unavailable` on server-side failures (useful for load balancers that route on HTTP status), add `--emit-http-errors` or set `SUPERBANK_RPC_EMIT_HTTP_ERRORS=true`. Only internal errors (`-32603`), timeouts (`-32000`), node unhealthy (`-32005`), and storage unreachable (`-32019`) are promoted to HTTP 503 — client and data-condition errors remain 200 OK.
+By default, all JSON-RPC responses use HTTP `200 OK` — including error bodies. To return HTTP `503 Service Unavailable` on server-side failures (useful for load balancers that route on HTTP status), add `--emit-http-errors` or set `SUPERBANK_RPC_EMIT_HTTP_ERRORS=true`. Only internal errors (`-32603`), timeouts (`-32000`), node unhealthy (`-32005`), and storage unreachable (`-32019`) are promoted to HTTP 503 — client and data-condition errors remain 200 OK. One `-32603` is not promoted: a `getInflationReward` request whose `epoch` is out of range.
 
 Test it:
 

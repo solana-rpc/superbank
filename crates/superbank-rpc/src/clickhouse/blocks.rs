@@ -41,7 +41,7 @@ use super::types::{
     StoredAccountsTransactionRecord, StoredTransactionRecord,
 };
 
-pub(super) fn inflation_epoch_slot_bounds(
+pub(crate) fn inflation_epoch_slot_bounds(
     epoch: u64,
     schedule: &EpochSchedule,
 ) -> Option<(u64, u64)> {

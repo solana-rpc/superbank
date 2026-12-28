@@ -48,6 +48,7 @@ Notes:
   Missing rewards are returned as `null` only after the address's required partition is available.
   Dedicated address, concurrency, timeout, thread, memory, and read-byte limits are enabled by
   default. Address-limit rejections use code `-32602` and message `Too many inputs provided; max N`, where N is the configured limit. The default remains 100; set `GET_INFLATION_REWARD_MAX_ADDRESSES=32` for Agave limit parity.
+- `getInflationReward` rejects a requested `epoch` whose slot range does not fit in `u64` before it reads anything, unless the address list is empty. The error is `-32603` (`Internal error`) over HTTP `200`, also with `--emit-http-errors`, because the request is at fault. A batch is still HTTP `503` when another entry has a server-side failure.
 - `getInflationReward` sums every stake-account reward entry for an address in its reward block into `amount`, and reports the block revenue sharing part as `blockRewardAmount`. The field is `null` until `BLOCK_REVENUE_SHARING_ACTIVATION_SLOT` marks the feature active for the reward epoch. See the [Agave 4.5 compatibility notes](../../docs/agave-4.5-compatibility.md).
 - `getBlocks` and `getBlocksWithLimit` accept `minContextSlot` and return `-32016` when the context slot at the requested commitment is below it.
   Historical non-partitioned rewards do not require block height metadata. Partitioned rewards
@@ -574,6 +575,18 @@ For a mixed batch, successful items can have `handler_status=200` while the enve
 responses and cannot provide a total-request denominator. Per-method request metrics continue
 to describe handler outcomes before envelope promotion.
 
+## getRecentPrioritizationFees POC
+
+Build with the Cargo feature `recent-prioritization-fees` and enable both `RECENT_PRIORITIZATION_FEES_ENABLED=true` and the gRPC head cache. The method and fee collection are disabled by default. The POC uses the existing head subscription. A request reads an in-memory cache of up to 150 sampled, confirmed blocks.
+
+The optional first parameter is an array of up to 128 public keys, counted before deduplication. The optional second parameter accepts `{"percentile":5000}` for the median. With no percentile, each slot reports the minimum observed price in micro-lamports per compute unit. Each requested account has its own distribution of transactions that write-lock it. The result is the maximum of the block value and the available account values. The response lists `slot` and `prioritizationFee` in ascending slot order. [Solana RPC method](https://solana.com/developers/docs/rpc/http/getrecentprioritizationfees) · [Percentile extension](https://docs.triton.one/solana/sending-transactions/priority-fees-api)
+
+Percentile selection follows the public historical implementation. It accepts zero as the minimum and rejects values above 10000. Sorted samples retain ties. For a nonempty set of size `n`, the zero-based index is `min(percentile, 9999) * n / 10000` with integer division. Thus 9999 and 10000 select the same sample, which can fall below the maximum for more than 10000 samples. [Historical percentile implementation](https://github.com/rpcpool/solana-public/blob/v1.17.23-getrpf/runtime/src/prioritization_fee.rs)
+
+The fee model uses Agave v4.5.0-rc.1 with its feature set and reserved keys fully activated and default account lock limits (64 for legacy/v0, 96 for v1 under this profile). The stream supplies the vote marker, landed transaction, charged fee and resolved lookup addresses. A nonzero charged fee on a landed transaction stands in for a fee-paying commit, including a failed execution that paid a fee. The model excludes simple votes, invalid configurations or locks, and zero compute limits. It computes effective prices from the priority fee and requested or default limit. For example, a legacy bid of 1 micro-lamport at a 200000-unit limit rounds up to a one-lamport priority fee, producing an effective price of 5. V1 uses its inline priority fee in lamports. [Agave fee cache](https://github.com/anza-xyz/agave/blob/v4.5.0-rc.1/runtime/src/prioritization_fee_cache.rs) · [Agave transaction configuration](https://github.com/anza-xyz/agave/blob/v4.5.0-rc.1/runtime-transaction/src/transaction_meta.rs)
+
+Only complete, identified banks contribute. A confirmed bank with no eligible transactions advances coverage without consuming a sample slot. Cache history starts over on a session change, a known canonical fork, or a break in the observed parent chain. Late older banks cannot extend the current history. Contradictory confirmed identities for one slot suppress results until a new subscription. A healthy cache with no samples returns an empty array. On startup or when fee coverage is stale, disconnected, or unverifiable, valid requests receive JSON-RPC error `-32005` with message `Recent prioritization fee data unavailable` and `numSlotsBehind: null`. A result requires a trusted confirmed tip matching the latest fee observation and a fee confirmation age within the head freshness limit. The feed does not supply the validator's feature activations or operator lock-limit overrides. Validator parity and production freshness are unverified.
+
 ## Optional gRPC head cache (`grpc-head-cache`)
 
 When compiled with `--features grpc-head-cache` and enabled at runtime, superbank-rpc subscribes to
@@ -733,12 +746,12 @@ Signature and address reads use an in-process Bloom membership index to exclude 
 partitions before querying ClickHouse. This preserves whole-partition eviction without making
 key lookups search every retained partition. Signature status batches, pagination-bound signature
 lookups, regular/hot address history, and token-owner history use the same routing mechanism.
-`getSignaturesForAddress` reads every candidate partition in one local query over a single slot
-range from the oldest to the newest candidate, so a full page and a partial page that falls
-through to the source each cost one admission and one round trip. Skipped partitions inside the
-range are definite index negatives; a range, unlike an `intDiv(slot, width) IN (...)` set, keeps
-primary-key analysis on binary search. The local page runs concurrently with the source query for
-the request's own bounds and limit. A complete local page (full, or bounded by an `until` inside the
+`getSignaturesForAddress` reads every candidate partition in one local query, so a full page and
+a partial page that falls through to the source each cost one admission and one round trip. The
+query filters on one slot range from the oldest to the newest candidate and, unless the candidates
+fill that range, on `_partition_id IN (...)` with them. ClickHouse then opens only the candidates'
+parts, and the range, unlike an `intDiv(slot, width) IN (...)` set, keeps primary-key analysis on
+binary search. The local page runs concurrently with the source query for the request's own bounds and limit. A complete local page (full, or bounded by an `until` inside the
 covered span) answers if it arrives first, and the source read is left to finish and is discarded,
 because cancelling a source read holds its admission until termination is verified. Otherwise the
 source page answers alone and a pending local read is cancelled. If the source fails, the request
@@ -814,7 +827,7 @@ With `GSFA_RACE_PRIMARY=false`, a local page that reaches the coverage floor wit
 The race path (`GSFA_RACE_PRIMARY=true`) asks the source for the full page and does not use this cache.
 
 `getSignatureStatuses` batches read their candidate
-partitions the same way, in one query over the candidates' slot range, while that range costs at
+partitions the same way, in one query over the candidate partitions, while it costs at
 most 1,024 signature-partition lookups or four times the lookups of per-partition queries (after a
 restart, unknown partitions make every signature a candidate); larger sparse batches query
 candidate partitions newest first. Local tables merge each partition to one part once it has
@@ -930,10 +943,10 @@ errors, invalidation, and slots first covered during the lookup fall back to the
 An index entry whose payload is unavailable also falls back. Cache format and retention
 are unchanged.
 
-A Bloom-positive `getTransaction` first runs one local query over the slot span of its
-candidate partitions: it resolves the newest indexed position and returns that payload
-under a single admission. A row is used only when its slot is covered and lies in a
-candidate partition. No row, or any other row, is not a miss: the attempt then runs the
+A Bloom-positive `getTransaction` first runs one local query over its candidate partitions,
+with the same slot range and partition filter: it resolves the newest indexed position and
+returns that payload under a single admission. A row is used only when its slot is covered.
+No row, or any other row, is not a miss: the attempt then runs the
 separate position and payload reads above with the same candidates, and only they can
 prove absence. When the fused query returns no row and there are several candidate
 partitions, the fallback first runs the fused query's position lookup alone over the same
@@ -1030,7 +1043,7 @@ Configuration:
 | `--disk-cache-fused-get-tx=<bool>` | `DISK_CACHE_FUSED_GET_TX` | `true` | Reads a local `getTransaction` position and payload in one query before the two-step lookup. `false` uses only the two-step lookup (position, then payload). |
 | `--disk-cache-get-tx-span-check=<bool>` | `DISK_CACHE_GET_TX_SPAN_CHECK` | `true` | After an empty fused `getTransaction` read over more than one candidate partition, asks the whole span for a position once and skips the per-partition probes when it holds none (reason `span_empty`). `false` always runs the per-partition probes. |
 | `--disk-cache-eviction-safe-hits=<bool>` | `DISK_CACHE_EVICTION_SAFE_HITS` | `true` | Serves a local `getTransaction` row found across an eviction while its slot is still covered. `false` makes eviction discard every in-flight read. |
-| `--disk-cache-status-span-query=<bool>` | `DISK_CACHE_STATUS_SPAN_QUERY` | `true` | Looks up local signature statuses with one query over the candidates' slot span (within the lookup cap). `false` queries candidate partitions one at a time, newest first. |
+| `--disk-cache-status-span-query=<bool>` | `DISK_CACHE_STATUS_SPAN_QUERY` | `true` | Looks up local signature statuses with one query over the candidate partitions (within the lookup cap). `false` queries candidate partitions one at a time, newest first. |
 | `--disk-cache-compact-transactions-parts` | `DISK_CACHE_COMPACT_TRANSACTIONS_PARTS` | `false` | Writes new local `transactions` parts as Compact; raise `DISK_CACHE_MAX_BYTES` (~13.5% more bytes) with it. `false` resets the layout settings at startup so new parts use the server default. Never rebuilds the cache. |
 | `--gsfa-race-primary=<bool>` | `GSFA_RACE_PRIMARY` | `true` | Races the local `getSignaturesForAddress` page against the primary's full page. `false` awaits the local page first and asks the primary only for the remainder below the coverage floor. |
 | `--disk-cache-get-tx-unknown-timeout-ms` | `DISK_CACHE_GET_TX_UNKNOWN_TIMEOUT_MS` | `150` | Budget for one local `getTransaction` attempt while more than 4 signature-index partitions have unknown membership (index build after a restart); capped at the getTransaction budget. Positive integer. |

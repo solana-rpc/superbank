@@ -23,6 +23,8 @@ mod banks;
 mod convert;
 pub(crate) mod coverage;
 pub(crate) mod dragonsmouth;
+#[cfg(feature = "recent-prioritization-fees")]
+mod fees;
 mod protocol;
 
 #[derive(Debug, Clone, Copy)]
@@ -232,6 +234,7 @@ pub(crate) struct TransactionCountOverlay {
 /// This is optimized for read concurrency (DashMap + immutable `Arc` values) and
 /// fast merges in the RPC handlers.
 pub(crate) struct HeadCache {
+    pub(crate) fees_enabled: bool,
     banks: std::sync::RwLock<banks::BankState>,
     pub(crate) coverage: std::sync::RwLock<coverage::HeadCoverage>,
     retain_slots: u64,
@@ -294,6 +297,7 @@ pub(crate) struct HeadCache {
 impl HeadCache {
     pub(crate) fn new(retain_slots: u64, max_per_address: usize) -> Self {
         Self {
+            fees_enabled: false,
             banks: std::sync::RwLock::default(),
             coverage: std::sync::RwLock::default(),
             retain_slots: retain_slots.max(1),

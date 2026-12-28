@@ -272,3 +272,70 @@ async fn status_span_latency_benchmark() {
         execute(&client, &format!("DROP DATABASE {database} SYNC")).await;
     }
 }
+
+#[tokio::test]
+#[ignore = "requires disposable ClickHouse"]
+async fn sparse_status_span_hides_covered_status_during_append() {
+    let (client, _source, cache) = address_latency::setup(Duration::from_secs(5)).await;
+    let db = &cache.inner.cfg.database;
+    execute(&client, &format!("INSERT INTO {db}.signatures (signature,slot,slot_idx) SELECT toFixedString(concat('sparse-',toString(number)),64),108,toUInt32(number) FROM numbers(128)")).await;
+    cache.inner.key_index.clear_signatures();
+    cache.build_signature_indexes().await;
+
+    let target = signature(12);
+    let mut batch = vec![target];
+    batch.extend((0..128).map(|idx| named_signature("sparse", idx)));
+    assert_eq!(
+        cache
+            .inner
+            .key_index
+            .signature_candidates(1, 10, key_index::SignatureHash::new(target.as_ref()))
+            .partitions,
+        vec![1]
+    );
+    assert!(batch[1..].iter().all(|sig| {
+        cache
+            .inner
+            .key_index
+            .signature_candidates(1, 10, key_index::SignatureHash::new(sig.as_ref()))
+            .partitions
+            == vec![10]
+    }));
+
+    // Hold an append after the materialized view writes the duplicate and before coverage is published.
+    cache.inner.coverage.write().unwrap().remove(109);
+    let append = cache.begin_fill(109, 109);
+    execute(&client, &format!("INSERT INTO {db}.transactions (signature,slot,slot_idx,tx_signatures) VALUES (toFixedString('sig-12',64),109,1,[toFixedString('sig-12',64)])")).await;
+    assert!(!cache.covers_slot(109));
+    assert!(!signature_candidate(&cache, 10, target));
+
+    let before = status_queries(&client, &cache).await;
+    let single = cache.get_sig_statuses(batch.clone()).await;
+    let middle = status_queries(&client, &cache).await;
+    let per_partition = cache.get_sig_statuses_per_partition(batch).await;
+    let after = status_queries(&client, &cache).await;
+    assert_eq!(slots(&per_partition)[0], Some(12));
+    assert_eq!(single[1..], per_partition[1..]);
+    eprintln!(
+        "default: {:?} ({} queries), per-partition: {:?} ({} queries)",
+        slots(&single)[0],
+        middle - before,
+        slots(&per_partition)[0],
+        after - middle
+    );
+    assert_eq!(middle - before, 1);
+    assert_eq!(after - middle, 2);
+    assert_eq!(
+        slots(&single)[0],
+        Some(12),
+        "unpublished duplicate masked the covered status"
+    );
+
+    drop(append);
+    execute(&client, &format!("DROP DATABASE {db} SYNC")).await;
+    execute(
+        &client,
+        &format!("DROP DATABASE {} SYNC", db.trim_end_matches("_cache")),
+    )
+    .await;
+}
