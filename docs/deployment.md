@@ -32,7 +32,7 @@ Runs ClickHouse as a single-node StatefulSet plus a Service:
   - HTTP: `8123`
   - Native/TCP: `9000`
 - StatefulSet `clickhouse`:
-  - Image: `clickhouse/clickhouse-server:26.1.2.11`
+  - Image: `clickhouse/clickhouse-server:26.8.36.3`
   - Credentials are provided via the Secret `superbank-clickhouse` (`CLICKHOUSE_USER`,
     `CLICKHOUSE_PASSWORD`).
   - Data storage uses `emptyDir` (ephemeral).

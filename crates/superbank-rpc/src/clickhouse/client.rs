@@ -985,6 +985,23 @@ impl ClickHouseClient {
         }
     }
 
+    /// Rejects a server whose reverse-key pruning can drop rows from address pages.
+    pub(crate) async fn verify_minimum_version(
+        &self,
+    ) -> Result<(), super::version::VersionCheckError> {
+        super::version::verify_minimum_version(
+            &self.client,
+            &self.url,
+            self.verification_timeouts.startup,
+        )
+        .await
+    }
+
+    async fn prepare_startup(&self) -> ProcessingResult<()> {
+        self.verify_minimum_version().await?;
+        self.initialize_read_cancellation().await
+    }
+
     pub(crate) async fn initialize_read_cancellation(&self) -> ProcessingResult<()> {
         self.read_endpoint.initialize().await?;
         if let Some(topology) = self.shard_topology.as_ref() {
@@ -1826,7 +1843,7 @@ impl ClickHouseClient {
     }
 
     pub async fn create_tables(&mut self) -> ProcessingResult<()> {
-        self.initialize_read_cancellation().await?;
+        self.prepare_startup().await?;
         let table_access_context = |table: &str| {
             format!(
                 "Cannot access ClickHouse table '{table}'. Ensure ClickHouse is running, credentials are correct, the table exists, and network connectivity is available"

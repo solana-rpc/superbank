@@ -76,7 +76,7 @@ For a native setup without Docker, including testnet genesis configuration, see
 	  --ulimit nofile=262144:262144 \
 	  -e CLICKHOUSE_SKIP_USER_SETUP=1 \
 	  -p 8123:8123 -p 9000:9000 \
-	  clickhouse/clickhouse-server:26.1.2.11
+	  clickhouse/clickhouse-server:26.8.36.3
 ```
 
 `CLICKHOUSE_SKIP_USER_SETUP=1` makes the image's `default` user reachable through the mapped

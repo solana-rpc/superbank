@@ -55,7 +55,7 @@ if [[ -n "${bps_slot}" && "${percent_era}" == "true" ]] ||
 fi
 threads="${JETSTREAMER_THREADS:-4}"
 container="clickhouse"
-image="clickhouse/clickhouse-server:26.1.2.11"
+image="clickhouse/clickhouse-server:26.8.36.3"
 dsn="http://localhost:8123"
 
 wait_for_clickhouse() {

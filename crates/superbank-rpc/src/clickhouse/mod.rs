@@ -24,6 +24,7 @@ mod transactions;
 mod types;
 mod util;
 pub mod verification;
+mod version;
 
 pub(crate) use blocks::inflation_epoch_slot_bounds;
 #[cfg(all(test, feature = "disk-cache", feature = "grpc-head-cache"))]
@@ -64,6 +65,8 @@ pub(crate) use util::extract_memo;
 pub(crate) use util::parse_err_json;
 #[cfg(feature = "disk-cache")]
 pub(crate) use util::{GsfaFallbackMode, gsfa_fallback_mode};
+#[cfg(feature = "disk-cache")]
+pub(crate) use version::VersionCheckError;
 
 #[cfg(all(test, feature = "disk-cache"))]
 pub(crate) use local_transaction::build_fused_transaction_query;

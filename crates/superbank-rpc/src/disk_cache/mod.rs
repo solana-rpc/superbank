@@ -23,6 +23,7 @@ use crate::clickhouse::{
     BlockMetadataRecord, ClickHouseClient, ClickHouseClientOptions, ClickHouseTableNames,
     QueryCacheConfig, RoutingPolicy, RoutingScope, RoutingTransport, SignatureRecord, SlotBoundary,
     StoredBlockPayload, StoredBlockRecord, StoredTransactionRecord, TokenAccountsFilter,
+    VersionCheckError,
 };
 use crate::config::ClickHouseStartupTableCheck;
 use crate::solana_sdk;
@@ -56,6 +57,8 @@ pub(crate) enum DiskCacheError {
     Schema(#[from] schema::SchemaError),
     #[error("clickhouse cache operation failed: {0}")]
     ClickHouse(String),
+    #[error("unsupported disk-cache server: {0}")]
+    UnsupportedVersion(String),
     #[error("invalid disk-cache configuration: {0}")]
     Config(String),
     #[error("slot {slot} incomplete: expected {expected} transactions, got {actual}")]
@@ -68,6 +71,25 @@ pub(crate) enum DiskCacheError {
         "disk cache byte budget {max_bytes} remains exceeded after eviction: {actual_bytes} bytes"
     )]
     ByteBudgetExceeded { max_bytes: u64, actual_bytes: u64 },
+}
+
+impl DiskCacheError {
+    /// An unsupported server cannot recover by retrying, so it stops startup even when the
+    /// cache is optional.
+    pub(crate) fn stops_startup(&self, required: bool) -> bool {
+        required || matches!(self, Self::UnsupportedVersion(_))
+    }
+}
+
+impl From<VersionCheckError> for DiskCacheError {
+    fn from(error: VersionCheckError) -> Self {
+        match error {
+            VersionCheckError::Unavailable { .. } => Self::ClickHouse(error.to_string()),
+            VersionCheckError::TooOld { .. } | VersionCheckError::Unrecognized { .. } => {
+                Self::UnsupportedVersion(error.to_string())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1376,6 +1398,15 @@ impl DiskCache {
     }
 }
 
+/// Checks the local server before any DDL reaches it.
+async fn prepare_admin(admin: &ClickHouseClient) -> Result<(), DiskCacheError> {
+    admin.verify_minimum_version().await?;
+    admin
+        .initialize_read_cancellation()
+        .await
+        .map_err(|err| DiskCacheError::ClickHouse(err.to_string()))
+}
+
 /// Validate cancellation before schema reads, create the cache database through
 /// the default-database admin, then enable reads using the cache database.
 async fn bootstrap_schema(
@@ -1384,10 +1415,7 @@ async fn bootstrap_schema(
     admin: &ClickHouseClient,
     local: &mut ClickHouseClient,
 ) -> Result<SourceSchemaSnapshot, DiskCacheError> {
-    admin
-        .initialize_read_cancellation()
-        .await
-        .map_err(|err| DiskCacheError::ClickHouse(err.to_string()))?;
+    prepare_admin(admin).await?;
     source
         .initialize_read_cancellation()
         .await
@@ -1510,6 +1538,23 @@ fn upper_bound_reaches_tip(query: &index::DiskTfaQuery, tip: u64) -> bool {
 mod tests {
     use super::*;
     use crate::clickhouse::SortOrder;
+
+    #[test]
+    fn unsupported_server_stops_startup_even_when_the_cache_is_optional() {
+        let unsupported = DiskCacheError::from(VersionCheckError::Unrecognized {
+            url: "http://127.0.0.1:8123/".to_string(),
+            detected: "custom".to_string(),
+        });
+        assert!(unsupported.stops_startup(false));
+        assert!(unsupported.stops_startup(true));
+
+        let unavailable = DiskCacheError::from(VersionCheckError::Unavailable {
+            url: "http://127.0.0.1:8123/".to_string(),
+            reason: "connection refused".to_string(),
+        });
+        assert!(!unavailable.stops_startup(false));
+        assert!(unavailable.stops_startup(true));
+    }
 
     #[test]
     fn range_rows_require_every_produced_or_skipped_slot() {
