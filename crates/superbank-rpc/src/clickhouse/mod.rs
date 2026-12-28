@@ -25,6 +25,7 @@ mod types;
 mod util;
 pub mod verification;
 
+pub(crate) use blocks::inflation_epoch_slot_bounds;
 #[cfg(all(test, feature = "disk-cache", feature = "grpc-head-cache"))]
 pub(crate) use cache::SignatureSlotCache;
 #[cfg(feature = "disk-cache")]

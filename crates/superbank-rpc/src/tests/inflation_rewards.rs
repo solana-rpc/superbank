@@ -1845,3 +1845,164 @@ async fn a_lookup_cut_off_by_the_request_timeout_still_reports_clickhouse() {
         "a timed-out lookup must stay routed as clickhouse: {text}"
     );
 }
+
+// Requested epochs whose payout slot range does not fit in u64.
+
+/// The last epoch the 432,000-slot schedule accepts: its payout epoch still starts below u64::MAX.
+const LAST_EPOCH_IN_RANGE: u64 = 42_700_796_466_919;
+
+const OUT_OF_RANGE_EPOCHS: [u64; 4] = [
+    LAST_EPOCH_IN_RANGE + 1,
+    99_999_999_999_999,
+    u64::MAX - 1,
+    u64::MAX,
+];
+
+const INTERNAL_ERROR_BODY: &str =
+    r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}"#;
+
+fn request_with_config(addresses: &[u8], config: Value) -> Value {
+    let mut request = request_for(addresses);
+    request["params"][1] = config;
+    request
+}
+
+/// States with the response cache off and on. `Mock` fails the test on any query not queued.
+async fn epoch_range_states(mock: &Mock) -> [Arc<AppState>; 2] {
+    [initialized_state(mock).await, cached_state(mock).await]
+}
+
+#[tokio::test]
+async fn out_of_range_epoch_returns_http_200_without_a_query() {
+    let mock = Mock::new();
+    for state in epoch_range_states(&mock).await {
+        for epoch in OUT_OF_RANGE_EPOCHS {
+            let request = request_with_config(&[2, 3], json!({"epoch": epoch}));
+            let response = raw_response(&state, &request).await;
+            assert_eq!(response.body, INTERNAL_ERROR_BODY, "{epoch}");
+            assert_eq!(response.status, StatusCode::OK, "{epoch}");
+            assert_eq!(response.sources, "none", "{epoch}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn out_of_range_epoch_is_rejected_before_context_slot_and_admission() {
+    let mock = Mock::new();
+    let state = initialized_state(&mock).await;
+    let _permit = state
+        .get_inflation_reward_sem
+        .clone()
+        .expect("method admission")
+        .try_acquire_owned()
+        .expect("free permit");
+    let request = request_with_config(&[2], json!({"epoch": u64::MAX, "minContextSlot": 1}));
+    let response = raw_response(&state, &request).await;
+    assert_eq!(response.body, INTERNAL_ERROR_BODY);
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.sources, "none");
+}
+
+#[tokio::test]
+async fn out_of_range_epoch_without_addresses_keeps_its_empty_result() {
+    let mock = Mock::new();
+    for state in epoch_range_states(&mock).await {
+        let request = request_with_config(&[], json!({"epoch": u64::MAX}));
+        let response = raw_response(&state, &request).await;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(response.body, r#"{"jsonrpc":"2.0","id":1,"result":[]}"#);
+    }
+}
+
+#[tokio::test]
+async fn future_epoch_in_range_is_still_looked_up() {
+    let mock = Mock::new();
+    for state in epoch_range_states(&mock).await {
+        for epoch in [1_000_000, LAST_EPOCH_IN_RANGE] {
+            mock.add(handlers::provide(Vec::<Boundary>::new()));
+            let request = request_with_config(&[2], json!({"epoch": epoch}));
+            let response = raw_response(&state, &request).await;
+            assert_eq!(response.status, StatusCode::OK, "{epoch}");
+            assert_eq!(response.sources, "clickhouse", "{epoch}");
+            let error = &body_json(&response)["error"];
+            assert_eq!(error["code"], -32004, "{error}");
+        }
+    }
+}
+
+/// A backend that fails its first query. The client then probes for the failed query in the
+/// background, so the probe replies may or may not be used before the test ends.
+async fn failing_backend() -> (Mock, Arc<AppState>) {
+    let mut mock = Mock::new();
+    mock.non_exhaustive();
+    let state = initialized_state(&mock).await;
+    mock.add(handlers::failure(StatusCode::INTERNAL_SERVER_ERROR));
+    for _ in 0..2 {
+        mock.add(handlers::provide([Probe {
+            node: "rewards-fixture".into(),
+            active_id: String::new(),
+        }]));
+    }
+    (mock, state)
+}
+
+#[tokio::test]
+async fn backend_failure_for_an_epoch_in_range_is_still_http_503() {
+    let (_mock, state) = failing_backend().await;
+    let response = raw_response(&state, &request()).await;
+    assert_eq!(response.body, INTERNAL_ERROR_BODY);
+    assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn batch_is_http_503_only_when_an_entry_has_a_server_side_failure() {
+    let mock = Mock::new();
+    let state = initialized_state(&mock).await;
+    let out_of_range = request_with_config(&[2], json!({"epoch": u64::MAX}));
+    let error: Value = serde_json::from_str(INTERNAL_ERROR_BODY).expect("error body");
+    let success = json!({"jsonrpc": "2.0", "id": 1, "method": "getEpochSchedule"});
+
+    let response = raw_response(&state, &json!([out_of_range, success])).await;
+    let body = body_json(&response);
+    assert_eq!(body[0], error);
+    assert!(body[1]["result"].is_object(), "{body}");
+    assert_eq!(response.status, StatusCode::OK);
+
+    for failing_first in [false, true] {
+        let (_mock, state) = failing_backend().await;
+        let batch = if failing_first {
+            json!([request(), out_of_range])
+        } else {
+            json!([out_of_range, request()])
+        };
+        let response = raw_response(&state, &batch).await;
+        assert_eq!(body_json(&response), json!([error, error]));
+        assert_eq!(response.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
+
+#[tokio::test]
+async fn out_of_range_epoch_counts_as_invalid_params() {
+    const ENDPOINT: &str = "inflation-epoch-range";
+    let mock = Mock::new();
+    let mut state = initialized_state(&mock).await;
+    Arc::get_mut(&mut state)
+        .expect("unshared state")
+        .metrics_header_capture
+        .capture_x_endpoint = true;
+    let mut headers = HeaderMap::new();
+    headers.insert("X-Endpoint", HeaderValue::from_static(ENDPOINT));
+    let request = request_with_config(&[2], json!({"epoch": u64::MAX}));
+    handle_json_rpc_value_with_headers(state, headers, &request).await;
+
+    let text = String::from_utf8(metrics::export_metrics().expect("metrics export"))
+        .expect("metrics should be valid UTF-8");
+    let lines = || text.lines().filter(|line| line.contains(ENDPOINT));
+    assert!(
+        lines().any(|line| line.starts_with("superbank_rpc_route_total_total{")
+            && line.contains("outcome=\"invalid_params\"")),
+        "{:?}",
+        lines().collect::<Vec<_>>()
+    );
+    assert!(!lines().any(|line| line.contains("backend_error")));
+}

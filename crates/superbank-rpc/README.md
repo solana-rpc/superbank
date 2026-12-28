@@ -48,6 +48,7 @@ Notes:
   Missing rewards are returned as `null` only after the address's required partition is available.
   Dedicated address, concurrency, timeout, thread, memory, and read-byte limits are enabled by
   default. Address-limit rejections use code `-32602` and message `Too many inputs provided; max N`, where N is the configured limit. The default remains 100; set `GET_INFLATION_REWARD_MAX_ADDRESSES=32` for Agave limit parity.
+- `getInflationReward` rejects a requested `epoch` whose slot range does not fit in `u64` before it reads anything, unless the address list is empty. The error is `-32603` (`Internal error`) over HTTP `200`, also with `--emit-http-errors`, because the request is at fault. A batch is still HTTP `503` when another entry has a server-side failure.
 - `getInflationReward` sums every stake-account reward entry for an address in its reward block into `amount`, and reports the block revenue sharing part as `blockRewardAmount`. The field is `null` until `BLOCK_REVENUE_SHARING_ACTIVATION_SLOT` marks the feature active for the reward epoch. See the [Agave 4.5 compatibility notes](../../docs/agave-4.5-compatibility.md).
 - `getBlocks` and `getBlocksWithLimit` accept `minContextSlot` and return `-32016` when the context slot at the requested commitment is below it.
   Historical non-partitioned rewards do not require block height metadata. Partitioned rewards

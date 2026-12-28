@@ -22,6 +22,10 @@ use std::borrow::Cow;
 use crate::rpc::types::{JsonRpcError, JsonRpcResponse};
 
 pub(crate) const JSON_RPC_INTERNAL_ERROR_CODE: i64 = -32603;
+/// Code for a requested epoch whose slot range does not fit in u64.
+const EPOCH_OUT_OF_RANGE_CODE: i32 = -32603;
+/// Change with the code: `-32603` always sends "Internal error".
+const EPOCH_OUT_OF_RANGE_MESSAGE: &str = "Internal error";
 pub(crate) const JSON_RPC_REQUEST_TIMEOUT_CODE: i64 = -32000;
 pub(crate) const JSON_RPC_REQUEST_TIMEOUT_MESSAGE: &str = "Request timeout";
 
@@ -46,7 +50,7 @@ pub(crate) fn is_http_503_eligible_json_rpc_error(code: i64, message: Option<&st
     false
 }
 
-fn with_http_503_marker(mut response: Response, eligible: bool) -> Response {
+pub(crate) fn with_http_503_marker(mut response: Response, eligible: bool) -> Response {
     // A failed serialization (HTTP 500, text body) stays unmarked, so promotion scans it.
     if response.status() == StatusCode::OK {
         response.extensions_mut().insert(JsonRpcHttp503(eligible));
@@ -152,6 +156,17 @@ fn json_rpc_solana_custom_error_response(id: Value, error: RpcCustomError) -> Re
 
 pub(crate) fn json_rpc_internal_error_response(id: Value) -> Response {
     json_rpc_error_response(id, -32603, "Internal error", None)
+}
+
+/// The caller's epoch is invalid, not the server, so this error stays HTTP 200 whatever its code.
+pub(crate) fn json_rpc_epoch_out_of_range_response(id: Value) -> Response {
+    let response = json_rpc_error_response(
+        id,
+        EPOCH_OUT_OF_RANGE_CODE,
+        EPOCH_OUT_OF_RANGE_MESSAGE,
+        None,
+    );
+    with_http_503_marker(response, false)
 }
 
 pub(crate) fn json_rpc_node_unhealthy_response(id: Value) -> Response {
