@@ -16,15 +16,15 @@ use anyhow::{Context, Result};
 use clickhouse::{Client as ClickHouseClient, Row};
 use serde::Deserialize;
 use serde_big_array::Array;
+use serde_bytes::ByteBuf;
 
 use crate::cli::Args;
 use crate::metrics;
 use crate::report::{Finding, FindingCode};
-use crate::verify::poh::Signature64;
-use crate::verify::{BlockInfo, EntryInfo};
+use crate::verify::{BlockInfo, EntryInfo, SignatureBytes};
 
-/// slot -> slot_idx -> all signatures of that transaction, in order.
-pub(crate) type TxSignaturesBySlot = BTreeMap<u64, BTreeMap<u32, Vec<Signature64>>>;
+/// slot -> slot_idx -> all original signatures of that transaction, in order.
+pub(crate) type TxSignaturesBySlot = BTreeMap<u64, BTreeMap<u32, Vec<SignatureBytes>>>;
 
 #[derive(Clone)]
 pub(crate) struct ChDb {
@@ -71,7 +71,30 @@ struct EntryRow {
 struct TxSignaturesRow {
     slot: u64,
     slot_idx: u32,
+    tx_version: Option<u8>,
     tx_signatures: Vec<Array<u8, 64>>,
+    tx_typed_signature_bytes: Vec<ByteBuf>,
+}
+
+impl TxSignaturesRow {
+    /// The signatures the entry hash commits to.
+    ///
+    /// `tx_signatures` of a v2 transaction holds its index key, so its originals come from the
+    /// typed signature column. `None` when they were not stored: the row predates that column
+    /// and its slot must be ingested again.
+    fn original_signatures(self) -> Option<Vec<SignatureBytes>> {
+        if self.tx_version != Some(2) {
+            return Some(self.tx_signatures.iter().map(|sig| sig.to_vec()).collect());
+        }
+        (!self.tx_typed_signature_bytes.is_empty()
+            && self.tx_typed_signature_bytes.len() == self.tx_signatures.len())
+        .then(|| {
+            self.tx_typed_signature_bytes
+                .into_iter()
+                .map(ByteBuf::into_vec)
+                .collect()
+        })
+    }
 }
 
 impl ChDb {
@@ -204,10 +227,13 @@ impl ChDb {
         start: u64,
         end: u64,
     ) -> Result<TxSignaturesBySlot> {
+        // A slot ingested again keeps its older v2 rows until they merge, or for good if their
+        // key differs, so prefer a row that has the original signatures.
         let query = format!(
-            "SELECT slot, slot_idx, tx_signatures \
+            "SELECT slot, slot_idx, tx_version, tx_signatures, tx_typed_signature_bytes \
              FROM {} WHERE slot BETWEEN {start} AND {end} \
-             ORDER BY slot, slot_idx LIMIT 1 BY slot, slot_idx",
+             ORDER BY slot, slot_idx, empty(tx_typed_signature_bytes) \
+             LIMIT 1 BY slot, slot_idx",
             self.transactions_table
         );
         let started = Instant::now();
@@ -221,13 +247,13 @@ impl ChDb {
 
         let mut by_slot: TxSignaturesBySlot = BTreeMap::new();
         for row in rows {
-            by_slot.entry(row.slot).or_default().insert(
-                row.slot_idx,
-                row.tx_signatures
-                    .into_iter()
-                    .map(|signature| *signature)
-                    .collect(),
-            );
+            let (slot, slot_idx) = (row.slot, row.slot_idx);
+            if let Some(signatures) = row.original_signatures() {
+                by_slot
+                    .entry(slot)
+                    .or_default()
+                    .insert(slot_idx, signatures);
+            }
         }
         Ok(by_slot)
     }
@@ -302,7 +328,10 @@ impl ChDb {
             let query = format!(
                 "SELECT slot, slot_idx AS index FROM {} \
                  WHERE slot BETWEEN {start} AND {end} GROUP BY slot, slot_idx \
-                 HAVING uniqExact((signature, tx_signatures)) > 1",
+                 HAVING uniqExact((signature, tx_signatures)) > 1 \
+                 OR uniqExactIf((tx_typed_signature_scheme, tx_typed_signature_bump, \
+                 tx_typed_signature_public_key, tx_typed_signature_bytes), \
+                 notEmpty(tx_typed_signature_bytes)) > 1",
                 self.transactions_table
             );
             for row in self
@@ -324,5 +353,41 @@ impl ChDb {
         }
 
         Ok(findings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(tx_version: Option<u8>, typed: Vec<Vec<u8>>) -> TxSignaturesRow {
+        TxSignaturesRow {
+            slot: 1,
+            slot_idx: 0,
+            tx_version,
+            tx_signatures: vec![Array([0xff; 64]); 2],
+            tx_typed_signature_bytes: typed.into_iter().map(ByteBuf::from).collect(),
+        }
+    }
+
+    #[test]
+    fn pre_v2_rows_use_tx_signatures() {
+        for version in [None, Some(0), Some(1)] {
+            assert_eq!(
+                row(version, vec![]).original_signatures(),
+                Some(vec![vec![0xff; 64]; 2])
+            );
+        }
+    }
+
+    #[test]
+    fn v2_rows_use_the_original_signatures_and_never_the_index_key() {
+        let typed = vec![vec![5; 64], vec![7; 2420]];
+        assert_eq!(
+            row(Some(2), typed.clone()).original_signatures(),
+            Some(typed)
+        );
+        assert_eq!(row(Some(2), vec![]).original_signatures(), None);
+        assert_eq!(row(Some(2), vec![vec![5; 64]]).original_signatures(), None);
     }
 }

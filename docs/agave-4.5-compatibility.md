@@ -1,6 +1,6 @@
 # Agave 4.5 compatibility
 
-The main workspace uses the Agave **4.5.0-rc.1** crates and Rust **1.99.1**. The behavior reference is the tagged [Agave v4.5.0-rc.1 source](https://github.com/anza-xyz/agave/tree/v4.5.0-rc.1). Compatibility covers the RPC methods that Superbank serves. The [4.4](agave-4.4-compatibility.md) and [4.3](agave-4.3-compatibility.md) contracts and rollout requirements also apply.
+The main workspace uses the Agave **5.0.0-alpha.2** crates from [`apfitzge/agave` at `6f54b247`](https://github.com/apfitzge/agave/tree/6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7) and Rust **1.99.1**. The behavior reference is the tagged [Agave v4.5.0-rc.1 source](https://github.com/anza-xyz/agave/tree/v4.5.0-rc.1). Compatibility covers the RPC methods that Superbank serves. The [4.4](agave-4.4-compatibility.md) and [4.3](agave-4.3-compatibility.md) contracts and rollout requirements also apply.
 
 ## Behavior changes
 

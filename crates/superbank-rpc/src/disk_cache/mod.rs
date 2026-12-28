@@ -775,7 +775,7 @@ impl DiskCache {
                 };
                 StoredBlockPayload::Metadata(metadata)
             }
-            TransactionDetails::Signatures => {
+            TransactionDetails::Signatures | TransactionDetails::Ids => {
                 let (metadata, signatures) = tokio::join!(
                     self.read_block_metadata(slot, show_rewards),
                     self.inner.local.get_block_signatures_by_slot(slot),

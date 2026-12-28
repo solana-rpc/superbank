@@ -9,7 +9,10 @@ pub(crate) mod structural;
 use std::collections::BTreeMap;
 
 use crate::report::{Finding, FindingCode};
-use poh::{Hash32, Signature64, next_hash, signature_merkle_root};
+use poh::{Hash32, next_hash, signature_merkle_root};
+
+/// One original transaction signature, whose length depends on its scheme.
+pub(crate) type SignatureBytes = Vec<u8>;
 
 /// Block metadata needed for verification (from `blocks_metadata`).
 #[derive(Debug, Clone)]
@@ -56,7 +59,7 @@ pub(crate) fn b58(bytes: &[u8]) -> String {
 }
 
 /// Verify a single block. `tx_signatures` maps `slot_idx` (transaction index
-/// within the block) to that transaction's complete signature list; it is only
+/// within the block) to that transaction's original signatures; it is only
 /// consulted in full mode. Chain linkage against the parent block is checked
 /// separately by the chain walk, which owns cross-block state.
 #[cfg(test)]
@@ -64,7 +67,7 @@ pub(crate) fn verify_block(
     mode: VerifyMode,
     block: &BlockInfo,
     entries: &[EntryInfo],
-    tx_signatures: &BTreeMap<u32, Vec<Signature64>>,
+    tx_signatures: &BTreeMap<u32, Vec<SignatureBytes>>,
     ticks_per_slot: u64,
     hashes_per_tick: Option<u64>,
 ) -> VerifyOutcome {
@@ -83,7 +86,7 @@ pub(crate) fn verify_block_in_era(
     mode: VerifyMode,
     block: &BlockInfo,
     entries: &[EntryInfo],
-    tx_signatures: &BTreeMap<u32, Vec<Signature64>>,
+    tx_signatures: &BTreeMap<u32, Vec<SignatureBytes>>,
     ticks_per_slot: u64,
     hashes_per_tick: Option<u64>,
     alpenglow: bool,
@@ -114,7 +117,7 @@ pub(crate) fn verify_block_in_era(
 fn verify_hash_chain(
     block: &BlockInfo,
     entries: &[EntryInfo],
-    tx_signatures: &BTreeMap<u32, Vec<Signature64>>,
+    tx_signatures: &BTreeMap<u32, Vec<SignatureBytes>>,
     outcome: &mut VerifyOutcome,
 ) {
     let mut prev = block.parent_blockhash;
@@ -184,7 +187,7 @@ fn verify_hash_chain(
 fn entry_mixin(
     slot: u64,
     entry: &EntryInfo,
-    tx_signatures: &BTreeMap<u32, Vec<Signature64>>,
+    tx_signatures: &BTreeMap<u32, Vec<SignatureBytes>>,
 ) -> Result<Option<Hash32>, Finding> {
     if entry.transaction_count == 0 {
         return Ok(None);
@@ -192,16 +195,17 @@ fn entry_mixin(
 
     let start = entry.starting_transaction_index;
     let end = start.saturating_add(entry.transaction_count);
-    let mut signatures: Vec<Signature64> = Vec::new();
+    let mut signatures: Vec<&[u8]> = Vec::new();
     for slot_idx in start..end {
         match tx_signatures.get(&slot_idx) {
-            Some(sigs) => signatures.extend_from_slice(sigs),
+            Some(sigs) => signatures.extend(sigs.iter().map(Vec::as_slice)),
             None => {
                 return Err(Finding::new(
                     slot,
                     FindingCode::MissingTransactions,
                     format!(
-                        "transaction at slot_idx {slot_idx} not found; mixin uncomputable for entry"
+                        "transaction at slot_idx {slot_idx} not found, or stored without its \
+                         original v2 signatures; mixin uncomputable for entry"
                     ),
                 )
                 .with_entry_index(entry.entry_index));
@@ -229,7 +233,11 @@ pub(crate) mod test_support {
         parent_slot: u64,
         start_hash: [u8; 32],
         layout: &[(u64, usize)],
-    ) -> (BlockInfo, Vec<EntryInfo>, BTreeMap<u32, Vec<Signature64>>) {
+    ) -> (
+        BlockInfo,
+        Vec<EntryInfo>,
+        BTreeMap<u32, Vec<SignatureBytes>>,
+    ) {
         let mut entries = Vec::new();
         let mut tx_signatures = BTreeMap::new();
         let mut prev = Hash::new_from_array(start_hash);
@@ -248,7 +256,7 @@ pub(crate) mod test_support {
                 tx_signatures
                     .entry(next_tx_index + txs.len() as u32)
                     .or_insert_with(Vec::new)
-                    .push(sig_bytes);
+                    .push(sig_bytes.to_vec());
                 txs.push(Transaction {
                     signatures: vec![signature],
                     message: Message::default(),

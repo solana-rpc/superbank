@@ -966,7 +966,9 @@ impl HeadCache {
                 metadata,
                 transactions,
             }),
-            TransactionDetails::None | TransactionDetails::Signatures => None,
+            TransactionDetails::None | TransactionDetails::Signatures | TransactionDetails::Ids => {
+                None
+            }
         }
     }
 

@@ -27,7 +27,9 @@ use crate::range::RangeSpec;
 use crate::report::{
     Finding, FindingClass, FindingCode, ReportWriter, RunCounters, SlotStatus, log_finding,
 };
-use crate::verify::{BlockInfo, EntryInfo, VerifyMode, VerifyOutcome, verify_block_in_era};
+use crate::verify::{
+    BlockInfo, EntryInfo, SignatureBytes, VerifyMode, VerifyOutcome, verify_block_in_era,
+};
 
 struct WindowData {
     end: u64,
@@ -374,7 +376,7 @@ fn verify_window(
     schedule: &crate::eras::HashesPerTickSchedule,
     alpenglow_genesis_slot: Option<u64>,
 ) -> Vec<VerifyOutcome> {
-    let empty_tx: BTreeMap<u32, Vec<[u8; 64]>> = BTreeMap::new();
+    let empty_tx: BTreeMap<u32, Vec<SignatureBytes>> = BTreeMap::new();
     pool.install(|| {
         window
             .blocks

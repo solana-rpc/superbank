@@ -38,9 +38,9 @@ grpc-streaming = [
 ]
 
 [dependencies]
-agave-feature-set = { version = "=4.5.0-rc.1", features = ["agave-unstable-api"], optional = true }
-agave-reserved-account-keys = { version = "=4.5.0-rc.1", features = ["agave-unstable-api"], optional = true }
-solana-runtime-transaction = { version = "=4.5.0-rc.1", features = ["agave-unstable-api"], optional = true }
+agave-feature-set = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7", features = ["agave-unstable-api"], optional = true }
+agave-reserved-account-keys = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7", features = ["agave-unstable-api"], optional = true }
+solana-runtime-transaction = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7", features = ["agave-unstable-api"], optional = true }
 
 axum = { workspace = true, features = ["macros"] }
 clap.workspace = true
@@ -55,9 +55,9 @@ serde-big-array = "0.5"
 solana-commitment-config = "3.0.0"
 solana-epoch-schedule = "3.0.0"
 solana-genesis-config = { version = "3", features = ["serde"] }
-solana-rpc-client-api = "=4.5.0-rc.1"
-solana-rpc-client-types = "=4.5.0-rc.1"
-solana-account-decoder-client-types = "=4.5.0-rc.1"
+solana-rpc-client-api = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7" }
+solana-rpc-client-types = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7" }
+solana-account-decoder-client-types = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7" }
 solana-clock = "3.0.0"
 solana-epoch-rewards-hasher = "3.1.0"
 solana-address = "2.0.0"
@@ -70,9 +70,9 @@ solana-signature = { version = "3.4.0", features = ["rand"] }
 solana-signer = "4.0.0"
 solana-transaction = { version = "6.0.0", features = ["serde", "wincode"] }
 solana-transaction-error = { version = "4.1.0", features = ["serde", "wincode"] }
-solana-transaction-context = "=4.5.0-rc.1"
-solana-storage-proto = { version = "=4.5.0-rc.1", features = ["agave-unstable-api"], optional = true }
-solana-transaction-status = { version = "=4.5.0-rc.1", features = ["agave-unstable-api"] }
+solana-transaction-context = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7" }
+solana-storage-proto = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7", features = ["agave-unstable-api"], optional = true }
+solana-transaction-status = { git = "https://github.com/apfitzge/agave", rev = "6f54b247b0a5ebcf26bf4ed6cc4bca1f69ffb5d7", features = ["agave-unstable-api"] }
 thiserror = "2.0.11"
 tokio.workspace = true
 tower = { version = "0.5", features = ["limit", "util"] }

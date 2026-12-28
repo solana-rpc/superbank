@@ -58,4 +58,30 @@ default-members = [
 # Local copy of bs58 0.5.1, see third_party/bs58/README.md. It replaces bs58 for every crate in
 # this workspace, the Solana crates included.
 [patch.crates-io]
+agave-transaction-view = { git = "https://github.com/blueshift-gg/agave-sdk", rev = "c166a83aac9916df582248527c81256b0e2aec05" }
+solana-message = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
+solana-svm-transaction = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
+solana-transaction = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
+solana-typed-signature = { git = "https://github.com/blueshift-gg/solana-sdk", rev = "68650ae75301f169e060698457594c9339b1bb4f" }
+blstrs = { git = "https://github.com/anza-xyz/blstrs", rev = "a1faffa3420bdaf4102425c43f00cdd815d4f145" }
+crossbeam-epoch = { git = "https://github.com/anza-xyz/crossbeam", rev = "5ee1c6ec671d94db14ed9238eb99e59a84555aad" }
+librocksdb-sys = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
+rocksdb = { git = "https://github.com/anza-xyz/rust-rocksdb", rev = "4dba80dfe9434e595a971f5b2985ff9ba4fb31e7" }
 bs58 = { path = "third_party/bs58" }
+
+# Exact pins to the versions Agave locks; a caret range fails once a newer release is published.
+[patch."https://github.com/blueshift-gg/solana-sdk"]
+solana-address = { version = "=2.9.1", registry = "crates-io" }
+solana-frozen-abi = { version = "=3.9.1", registry = "crates-io" }
+solana-frozen-abi-macro = { version = "=3.7.0", registry = "crates-io" }
+solana-hash = { version = "=4.7.0", registry = "crates-io" }
+solana-instruction = { version = "=4.0.0", registry = "crates-io" }
+solana-instruction-error = { version = "=3.1.0", registry = "crates-io" }
+solana-pubkey = { version = "=4.4.0", registry = "crates-io" }
+solana-sanitize = { version = "=3.0.1", registry = "crates-io" }
+solana-sdk-ids = { version = "=3.1.0", registry = "crates-io" }
+solana-sha256-hasher = { version = "=3.1.0", registry = "crates-io" }
+solana-short-vec = { version = "=3.3.0", registry = "crates-io" }
+solana-signature = { version = "=3.6.0", registry = "crates-io" }
+solana-signer = { version = "=4.0.0", registry = "crates-io" }
+solana-transaction-error = { version = "=4.1.0", registry = "crates-io" }
