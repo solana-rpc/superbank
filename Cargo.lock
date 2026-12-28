@@ -6855,6 +6855,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tonic",
+ "tonic-prost",
  "tracing",
  "tracing-subscriber",
  "wincode",

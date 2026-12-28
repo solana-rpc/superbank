@@ -58,6 +58,7 @@ solana-storage-proto = { version = "=4.5.0-rc.1", features = ["agave-unstable-ap
 solana-address = "1.1.0"
 solana-hash = "4.3.0"
 tokio = { workspace = true, features = ["test-util"] }
+tonic-prost = "0.14.3"
 
 # cargo-release (see release.toml): on final releases, point the root README's
 # docker image tags at the new version. This lives here, not on the root

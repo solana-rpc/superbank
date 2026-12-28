@@ -6,6 +6,9 @@
 #![allow(deprecated)]
 
 use std::{
+    any::Any,
+    collections::HashSet,
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -14,6 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
+use futures::FutureExt;
 use solana_storage_bigtable::{CredentialType, LedgerStorage, LedgerStorageConfig};
 use solana_transaction_status::ConfirmedBlock;
 use tokio::{
@@ -33,6 +37,19 @@ use crate::metrics;
 use crate::range::{RangeSpec, load_slot_list, parse_range_spec};
 use crate::rpc_client::build_rpc_client;
 use crate::shutdown::spawn_shutdown_watch;
+
+/// Most slot numbers to put in one log line or error.
+const MAX_SLOTS_PER_MESSAGE: usize = 100;
+
+/// Where a batch of slots came from, and so what a block that BigTable does
+/// not return means.
+#[derive(Clone, Copy)]
+enum SlotSource {
+    /// Discovery read the slot from a row key, so the block exists.
+    Discovered,
+    /// The operator listed the slot. It may never have had a block.
+    Listed,
+}
 
 #[derive(Clone, Copy)]
 struct SlotRange {
@@ -104,18 +121,6 @@ pub(crate) async fn run_bigtable_ingest(args: &Args) -> Result<()> {
 
     let storage = Arc::new(build_bigtable_storage(args).await?);
     let clickhouse = build_clickhouse_client(args);
-    let insert_tables = InsertTables::from_args(args);
-    let retry_config = Arc::new(RetryConfig {
-        max_retries: args.insert_max_retries,
-        base_ms: args.insert_retry_base_ms,
-        max_ms: args.insert_retry_max_ms,
-    });
-    let flush_config = BigtableFlushConfig {
-        transactions_flush_rows: args.transactions_flush_rows,
-        blocks_flush_rows: args.blocks_flush_rows,
-        flush_interval_secs: args.flush_interval_secs,
-        flush_every_block: args.flush_every_block,
-    };
 
     if let Some(slot_file) = args.bigtable_slot_file.as_ref() {
         info!(
@@ -140,6 +145,39 @@ pub(crate) async fn run_bigtable_ingest(args: &Args) -> Result<()> {
         );
     }
 
+    ingest_slots(
+        args,
+        storage,
+        clickhouse,
+        slot_range,
+        slot_list,
+        spawn_shutdown_watch(),
+    )
+    .await
+}
+
+/// Copies `slot_list`, or every block discovered in `slot_range`, into ClickHouse.
+async fn ingest_slots(
+    args: &Args,
+    storage: Arc<LedgerStorage>,
+    clickhouse: clickhouse::Client,
+    slot_range: SlotRange,
+    slot_list: Option<Vec<u64>>,
+    mut shutdown_rx: watch::Receiver<u64>,
+) -> Result<()> {
+    let insert_tables = InsertTables::from_args(args);
+    let retry_config = Arc::new(RetryConfig {
+        max_retries: args.insert_max_retries,
+        base_ms: args.insert_retry_base_ms,
+        max_ms: args.insert_retry_max_ms,
+    });
+    let flush_config = BigtableFlushConfig {
+        transactions_flush_rows: args.transactions_flush_rows,
+        blocks_flush_rows: args.blocks_flush_rows,
+        flush_interval_secs: args.flush_interval_secs,
+        flush_every_block: args.flush_every_block,
+    };
+
     let total_slots = match slot_list.as_ref() {
         Some(slots) => slots.len() as u64,
         None => slot_range
@@ -148,7 +186,6 @@ pub(crate) async fn run_bigtable_ingest(args: &Args) -> Result<()> {
             .saturating_add(1),
     };
     let progress_every = args.bigtable_progress_every_slots.max(1);
-    let mut shutdown_rx = spawn_shutdown_watch();
     let fatal = Arc::new(AtomicBool::new(false));
     let fetch_concurrency = args.bigtable_fetch_concurrency.max(1);
     let decode_concurrency = args.bigtable_decode_concurrency.max(1);
@@ -199,12 +236,13 @@ pub(crate) async fn run_bigtable_ingest(args: &Args) -> Result<()> {
                     return;
                 }
 
-                let blocks = match fetch_bigtable_slot_chunk(storage, slots).await {
+                let blocks = match fetch_bigtable_batch(storage, slots, SlotSource::Listed).await {
                     Ok(blocks) => blocks,
                     Err(err) => {
                         metrics::observe_source_error("bigtable_fetch", "error");
-                        fatal.store(true, Ordering::Relaxed);
+                        // Send before setting `fatal`, which aborts this task.
                         let _ = result_tx.send(Err(err)).await;
+                        fatal.store(true, Ordering::Relaxed);
                         return;
                     }
                 };
@@ -224,7 +262,7 @@ pub(crate) async fn run_bigtable_ingest(args: &Args) -> Result<()> {
                     if fatal.load(Ordering::Relaxed) {
                         return;
                     }
-                    if let Err(err) = decode_bigtable_blocks(
+                    if let Err(err) = decode_bigtable_batch(
                         blocks,
                         max_supported_tx_version,
                         flush_every_block,
@@ -294,15 +332,17 @@ pub(crate) async fn run_bigtable_ingest(args: &Args) -> Result<()> {
                         return;
                     }
 
-                    let blocks = match fetch_bigtable_slot_chunk(storage, slots).await {
-                        Ok(blocks) => blocks,
-                        Err(err) => {
-                            metrics::observe_source_error("bigtable_fetch", "error");
-                            fatal.store(true, Ordering::Relaxed);
-                            let _ = result_tx.send(Err(err)).await;
-                            return;
-                        }
-                    };
+                    let blocks =
+                        match fetch_bigtable_batch(storage, slots, SlotSource::Discovered).await {
+                            Ok(blocks) => blocks,
+                            Err(err) => {
+                                metrics::observe_source_error("bigtable_fetch", "error");
+                                // Send before setting `fatal`, which aborts this task.
+                                let _ = result_tx.send(Err(err)).await;
+                                fatal.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        };
 
                     if blocks.is_empty() {
                         return;
@@ -319,7 +359,7 @@ pub(crate) async fn run_bigtable_ingest(args: &Args) -> Result<()> {
                         if fatal.load(Ordering::Relaxed) {
                             return;
                         }
-                        if let Err(err) = decode_bigtable_blocks(
+                        if let Err(err) = decode_bigtable_batch(
                             blocks,
                             max_supported_tx_version,
                             flush_every_block,
@@ -354,7 +394,7 @@ pub(crate) async fn run_bigtable_ingest(args: &Args) -> Result<()> {
                         if let Err(err) = result
                             && !err.is_cancelled()
                         {
-                            warn!("bigtable fetch task failed: {err}");
+                            return Err(err).context("bigtable fetch task");
                         }
                     }
                     None => break,
@@ -389,15 +429,102 @@ pub(crate) async fn run_bigtable_ingest(args: &Args) -> Result<()> {
     Ok(())
 }
 
-async fn fetch_bigtable_slot_chunk(
+/// Fetches the blocks at `slots`. The client panics on some undecodable blocks
+/// and silently drops others, so both are turned into a report of the slots.
+async fn fetch_bigtable_batch(
     storage: Arc<LedgerStorage>,
     slots: Vec<u64>,
+    source: SlotSource,
 ) -> Result<Vec<(u64, ConfirmedBlock)>> {
-    let blocks = storage
-        .get_confirmed_blocks_with_data(slots)
-        .await
-        .context("bigtable get_confirmed_blocks_with_data")?;
-    Ok(blocks.collect())
+    let fetch = async {
+        let blocks = storage
+            .get_confirmed_blocks_with_data(slots.iter().copied())
+            .await
+            .context("bigtable get_confirmed_blocks_with_data")?;
+        Ok::<_, anyhow::Error>(blocks.collect::<Vec<_>>())
+    };
+    let blocks = match AssertUnwindSafe(fetch).catch_unwind().await {
+        Ok(result) => result?,
+        Err(panic) => {
+            // `chunks` never yields an empty batch.
+            let (first, last) = (slots[0], slots[slots.len() - 1]);
+            return Err(batch_panic_error("fetch", first, last, slots.len(), panic));
+        }
+    };
+
+    let returned: HashSet<u64> = blocks.iter().map(|(slot, _)| *slot).collect();
+    let missing: Vec<u64> = slots
+        .iter()
+        .copied()
+        .filter(|slot| !returned.contains(slot))
+        .collect();
+    if missing.is_empty() {
+        return Ok(blocks);
+    }
+    match source {
+        SlotSource::Discovered => Err(anyhow!(
+            "bigtable did not return {} of {} blocks that discovery found, at slots: {}{}",
+            missing.len(),
+            slots.len(),
+            join_slots(&missing[..missing.len().min(MAX_SLOTS_PER_MESSAGE)]),
+            match missing.len().saturating_sub(MAX_SLOTS_PER_MESSAGE) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            },
+        )),
+        SlotSource::Listed => {
+            for slots in missing.chunks(MAX_SLOTS_PER_MESSAGE) {
+                warn!(
+                    count = slots.len(),
+                    slots = %join_slots(slots),
+                    "bigtable returned no block for listed slots; they have no block or it could not be decoded"
+                );
+            }
+            Ok(blocks)
+        }
+    }
+}
+
+fn join_slots(slots: &[u64]) -> String {
+    let slots: Vec<String> = slots.iter().map(u64::to_string).collect();
+    slots.join(", ")
+}
+
+fn batch_panic_error(
+    stage: &str,
+    first: u64,
+    last: u64,
+    count: usize,
+    panic: Box<dyn Any + Send>,
+) -> anyhow::Error {
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown panic");
+    anyhow!("bigtable {stage} panicked for slots {first}..={last} ({count} in batch): {message}")
+}
+
+/// Runs on a detached blocking task, where nothing else would see a panic.
+fn decode_bigtable_batch(
+    blocks: Vec<(u64, ConfirmedBlock)>,
+    max_supported_tx_version: u8,
+    flush_every_block: bool,
+    result_tx: &mpsc::Sender<Result<BigtableBatch>>,
+) -> Result<()> {
+    let (Some((first, _)), Some((last, _))) = (blocks.first(), blocks.last()) else {
+        return Ok(());
+    };
+    let (first, last, count) = (*first, *last, blocks.len());
+    catch_unwind(AssertUnwindSafe(|| {
+        decode_bigtable_blocks(
+            blocks,
+            max_supported_tx_version,
+            flush_every_block,
+            result_tx,
+        )
+    }))
+    .unwrap_or_else(|panic| Err(batch_panic_error("decode", first, last, count, panic)))
 }
 
 fn decode_bigtable_blocks(
@@ -804,3 +931,6 @@ async fn build_bigtable_storage(args: &Args) -> Result<LedgerStorage> {
         .await
         .context("create bigtable client")
 }
+
+#[cfg(test)]
+mod batch_loss_tests;

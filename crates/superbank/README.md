@@ -400,6 +400,8 @@ cargo run -p superbank -- --config path/to/superbank.yaml
 - RPC and Bigtable modes do not currently populate the `entries` table because those sources do not expose the per-entry payload Superbank needs.
 - Bigtable epoch ranges use the RPC epoch schedule to resolve epochs to slots; provide `RPC_URL` when using `1-10` or single-epoch ranges.
 - Bigtable slot lists do not require `RPC_URL` because slots are explicit.
+- Bigtable ingest is fail-fast: a failed or panicked batch, or a block that range discovery found but the fetch did not return, exits nonzero and names the slots. Rows not yet written are discarded and there is no checkpoint, so rerun the same range; rows already written are replaced.
+- With a Bigtable slot list, a slot that returns no block is only logged as a warning (visible with `RUST_LOG=warn`), because a listed slot may never have had a block.
 - Superbank forces `async_insert=0` by default for ClickHouse writes; enable `--clickhouse-async-insert`
   only when your ClickHouse profile and dependent materialized views support it.
 
