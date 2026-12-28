@@ -798,10 +798,10 @@ fn merge_option<T>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn resolve(argv: &[&str]) -> Result<Args> {
+    pub(crate) fn resolve(argv: &[&str]) -> Result<Args> {
         let matches = CliArgs::command().get_matches_from(argv);
         let cli = CliArgs::from_arg_matches(&matches).unwrap();
         resolve_from(&matches, cli)

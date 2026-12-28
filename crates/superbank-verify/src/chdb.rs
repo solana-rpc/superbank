@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use clickhouse::{Client as ClickHouseClient, Row};
+use clickhouse::{Client as ClickHouseClient, Compression, Row};
 use serde::Deserialize;
 use serde_big_array::Array;
 
@@ -76,9 +76,13 @@ struct TxSignaturesRow {
 
 impl ChDb {
     pub(crate) fn new(args: &Args) -> Self {
+        // The client only decodes LZ4, but the server picks the codec and
+        // defaults to ZSTD since ClickHouse 26.9. Asking for LZ4 is a setting
+        // change, which `readonly=1` users may not make.
         let mut client = ClickHouseClient::default()
             .with_url(&args.clickhouse_url)
-            .with_database(&args.clickhouse_database);
+            .with_database(&args.clickhouse_database)
+            .with_compression(Compression::None);
         if !args.clickhouse_user.is_empty() {
             client = client.with_user(&args.clickhouse_user);
         }
@@ -324,5 +328,39 @@ impl ChDb {
         }
 
         Ok(findings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{Router, http::Uri};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::cli::tests::resolve;
+
+    #[tokio::test]
+    async fn queries_do_not_request_compressed_responses() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new().fallback({
+            let seen = Arc::clone(&seen);
+            move |uri: Uri| async move {
+                seen.lock().unwrap().push(uri.to_string());
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let args = resolve(&["superbank-verify", "--full", "--clickhouse-url", &url]).unwrap();
+        // The empty reply is not a valid result; only the request matters here.
+        let _ = ChDb::new(&args).fetch_blocks(1, 2).await;
+        server.abort();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].contains("compress=1"), "{}", seen[0]);
     }
 }
