@@ -14,6 +14,7 @@
 //   k6 run tests/k6/scenarios/replay/replay-test.js -e LOG_FILE=./tests/k6/data/replay/synthetic-gsfa-replay.csv -e TRAFFIC_MULTIPLIER=0.5
 
 import { sleep } from 'k6';
+import exec from 'k6/execution';
 import { config } from '../../lib/config.js';
 import { getSharedReplayData } from '../../lib/logs.js';
 import { getSignaturesForAddress } from '../../lib/rpc.js';
@@ -38,11 +39,14 @@ const originalRPS = requests.length / (replayData.totalDuration / 1000);
 
 console.log(`Replay: ${requests.length} requests, ${config.trafficMultiplier}x speed, target ${(originalRPS * config.trafficMultiplier).toFixed(0)} req/s`);
 
+// k6 rejects a shared-iterations scenario that has more VUs than iterations.
+const defaultVus = Math.min(10, requests.length);
+
 export const options = {
   scenarios: {
     replay: {
       executor: 'shared-iterations',
-      vus: Number(__ENV.REPLAY_VUS || 10),
+      vus: Number(__ENV.REPLAY_VUS || defaultVus),
       iterations: requests.length,
       maxDuration: `${Math.ceil(adjustedDuration / 1000) + 60}s`, // Add 60s buffer
     },
@@ -55,8 +59,8 @@ export const options = {
 };
 
 export default function () {
-  // Get the next request index atomically
-  const idx = __ITER;
+  // __ITER counts per VU, so use the scenario-wide index to send each request once
+  const idx = exec.scenario.iterationInTest;
 
   if (idx >= requests.length) {
     return;
