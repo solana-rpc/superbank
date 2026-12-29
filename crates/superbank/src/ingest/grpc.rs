@@ -25,9 +25,10 @@ use tracing::{debug, info, warn};
 use yellowstone_grpc_client::{ClientTlsConfig, GeyserGrpcClient};
 use yellowstone_grpc_proto::prelude::{
     CommitmentLevel, SlotStatus, SubscribeRequest, SubscribeRequestFilterBlockFooter,
-    SubscribeRequestFilterBlocks, SubscribeRequestFilterSlots, SubscribeUpdate,
-    SubscribeUpdateBlock, SubscribeUpdateBlockFooter, SubscribeUpdateEntry,
-    SubscribeUpdateTransactionInfo, subscribe_update::UpdateOneof,
+    SubscribeRequestFilterBlocks, SubscribeRequestFilterSlots,
+    SubscribeRequestFilterTransactions, SubscribeUpdate, SubscribeUpdateBlock,
+    SubscribeUpdateBlockFooter, SubscribeUpdateEntry, SubscribeUpdateTransactionInfo,
+    subscribe_update::UpdateOneof,
 };
 
 use crate::cli::{Args, FromSlotSpec, IngestSource};
@@ -1127,6 +1128,16 @@ pub(crate) fn build_subscribe_request(
         },
     );
 
+    // Yellowstone gRPC requires an explicit `transactions` map for a usable tx
+    // stream; blocks.include_transactions alone is not enough on current plugin
+    // versions. Match fumarole / dragonsmouth: empty filter = all transactions
+    // when the geyser `filter_limits.transactions.any` allows it.
+    let mut transactions = HashMap::new();
+    transactions.insert(
+        "transactions".to_string(),
+        SubscribeRequestFilterTransactions::default(),
+    );
+
     let mut slots = HashMap::new();
     if include_slot_notifications {
         slots.insert(
@@ -1144,6 +1155,7 @@ pub(crate) fn build_subscribe_request(
     SubscribeRequest {
         block_footer: footer.block_footer,
         blocks,
+        transactions,
         slots,
         commitment: Some(commitment),
         from_slot,
@@ -2522,6 +2534,7 @@ mod tests {
         let finalized = build_subscribe_request(2, Some(42), true, true);
         assert!(finalized.block_footer.contains_key("block_footer"));
         assert!(finalized.slots.contains_key("footer_finality"));
+        assert!(finalized.transactions.contains_key("transactions"));
         assert_eq!(finalized.commitment, Some(2));
     }
 
