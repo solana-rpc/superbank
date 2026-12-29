@@ -1128,10 +1128,6 @@ pub(crate) fn build_subscribe_request(
         },
     );
 
-    // Yellowstone gRPC requires an explicit `transactions` map for a usable tx
-    // stream; blocks.include_transactions alone is not enough on current plugin
-    // versions. Match fumarole / dragonsmouth: empty filter = all transactions
-    // when the geyser `filter_limits.transactions.any` allows it.
     let mut transactions = HashMap::new();
     transactions.insert(
         "transactions".to_string(),
