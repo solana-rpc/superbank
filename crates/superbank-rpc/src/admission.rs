@@ -8,7 +8,7 @@ pub(crate) mod get_block_queue;
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -150,18 +150,24 @@ impl BackendAdmission {
 
 /// Limits JSON-RPC calls that read source ClickHouse below `before_slot`. The permit follows the
 /// rules of [`BackendAdmission`]: one per call, kept until the call and its reads finish.
+///
+/// Permit order: old data, then backend, then HTTP. A call that waits for old data, or for
+/// another call that may, first lets go of its backend permit.
 #[derive(Debug)]
 pub(crate) struct OldDataAdmission {
     pool: BackendAdmission,
     limit: usize,
     before_slot: u64,
+    address_pages: bool,
 }
 
 impl OldDataAdmission {
     /// `None` when `limit` or `before_slot` is zero: no slot is old, or old reads are unlimited.
+    /// Pages of an address's history count only with `address_pages`.
     pub(crate) fn new(
         limit: usize,
         before_slot: u64,
+        address_pages: bool,
         queue_timeout: Duration,
     ) -> Option<Arc<Self>> {
         (limit > 0 && before_slot > 0).then(|| {
@@ -172,8 +178,13 @@ impl OldDataAdmission {
                 },
                 limit,
                 before_slot,
+                address_pages,
             })
         })
+    }
+
+    pub(crate) fn limits_address_pages(&self) -> bool {
+        self.address_pages
     }
 
     /// Permits held now, including those that abandoned reads still hold.
@@ -208,9 +219,63 @@ pub(crate) struct BackendAdmissionShed;
 #[derive(Debug)]
 pub(crate) struct BackendRequest {
     admission: Option<Arc<BackendAdmission>>,
-    permit: OnceCell<Option<Arc<OwnedSemaphorePermit>>>,
+    permit: Mutex<BackendPermit>,
+    /// Held while the call asks for a backend permit, so that it asks once at a time.
+    asking: tokio::sync::Mutex<()>,
     old_data: Option<Arc<OldDataAdmission>>,
     old_data_permit: OnceCell<Option<Arc<OwnedSemaphorePermit>>>,
+}
+
+#[derive(Debug, Default)]
+struct BackendPermit {
+    shed: bool,
+    /// Keeps the permit between the call's reads.
+    kept: Option<Arc<OwnedSemaphorePermit>>,
+    /// The permit while anything holds it: `kept`, or a read that still runs.
+    live: Weak<OwnedSemaphorePermit>,
+    /// Waits for old data under way in this call. Its reads may finish on a permit meanwhile,
+    /// but the call must not keep one.
+    old_data_waits: usize,
+}
+
+impl BackendRequest {
+    fn backend_permit(&self) -> MutexGuard<'_, BackendPermit> {
+        self.permit.lock().expect("backend permit poisoned")
+    }
+
+    /// The answer the call already has: its permit, or `Some(None)` once shed.
+    fn answered(&self) -> Option<Option<Arc<OwnedSemaphorePermit>>> {
+        let mut state = self.backend_permit();
+        if state.shed {
+            return Some(None);
+        }
+        let permit = state.live.upgrade()?;
+        state.keep(&permit);
+        Some(Some(permit))
+    }
+
+    /// Lets go of the backend permit until the returned guard drops.
+    fn wait_for_old_data(&self) -> OldDataWait<'_> {
+        let mut state = self.backend_permit();
+        state.old_data_waits += 1;
+        state.kept = None;
+        OldDataWait(self)
+    }
+}
+
+impl BackendPermit {
+    fn keep(&mut self, permit: &Arc<OwnedSemaphorePermit>) {
+        self.live = Arc::downgrade(permit);
+        self.kept = (self.old_data_waits == 0).then(|| permit.clone());
+    }
+}
+
+struct OldDataWait<'a>(&'a BackendRequest);
+
+impl Drop for OldDataWait<'_> {
+    fn drop(&mut self) {
+        self.0.backend_permit().old_data_waits -= 1;
+    }
 }
 
 tokio::task_local! {
@@ -226,7 +291,8 @@ pub(crate) async fn backend_request_scope<T>(
     let request = (admission.is_some() || old_data.is_some()).then(|| {
         Arc::new(BackendRequest {
             admission,
-            permit: OnceCell::new(),
+            permit: Mutex::default(),
+            asking: tokio::sync::Mutex::default(),
             old_data,
             old_data_permit: OnceCell::new(),
         })
@@ -249,8 +315,9 @@ pub(crate) async fn within_backend_request<T>(
     }
 }
 
-/// Admits the calling JSON-RPC call to source ClickHouse once; later reads share the permit,
-/// and a shed call stays shed. Outside a backend request this returns `None` at once.
+/// Admits the calling JSON-RPC call to source ClickHouse; later reads share the permit until the
+/// call waits for old data, and a shed call stays shed. Outside a backend request this returns
+/// `None` at once.
 pub(crate) async fn admit_backend(
     operation: &'static str,
 ) -> ProcessingResult<Option<Arc<OwnedSemaphorePermit>>> {
@@ -260,24 +327,36 @@ pub(crate) async fn admit_backend(
     let Some(admission) = request.admission.as_ref() else {
         return Ok(None);
     };
-    let permit = request
-        .permit
-        .get_or_init(|| admission.acquire(operation))
-        .await;
+    let _asking = request.asking.lock().await;
+    let permit = match request.answered() {
+        Some(answer) => answer,
+        None => {
+            let permit = admission.acquire(operation).await;
+            let mut state = request.backend_permit();
+            match &permit {
+                Some(permit) => state.keep(permit),
+                None => state.shed = true,
+            }
+            permit
+        }
+    };
     match permit {
-        Some(permit) => Ok(Some(permit.clone())),
+        Some(permit) => Ok(Some(permit)),
         None => Err(admission.shed_error("backend admission")),
     }
 }
 
-/// The first slot that is not old, when the calling JSON-RPC call has an old-data limit.
-pub(crate) fn old_data_before_slot() -> Option<u64> {
-    Some(current_backend_request()?.old_data.as_ref()?.before_slot)
+/// The slot to split an address page at, when the calling JSON-RPC call has an old-data limit
+/// that covers address pages.
+pub(crate) fn address_page_split_slot() -> Option<u64> {
+    let request = current_backend_request()?;
+    let old_data = request.old_data.as_ref()?;
+    old_data.address_pages.then_some(old_data.before_slot)
 }
 
 /// Admits the calling JSON-RPC call to old data once, if a read that can reach `lowest_slot`
-/// reads any. A shed call stays shed for old data only. Call it before taking any other
-/// ClickHouse permit, so a waiting call holds none that a read of recent data needs.
+/// reads any, and then to source ClickHouse. A shed call stays shed for old data only. The
+/// caller must not hold an HTTP permit, or a backend permit of its own.
 pub(crate) async fn admit_old_data(
     operation: &'static str,
     lowest_slot: u64,
@@ -292,13 +371,27 @@ pub(crate) async fn admit_old_data(
     else {
         return Ok(());
     };
-    match request
-        .old_data_permit
-        .get_or_init(|| old_data.acquire(operation))
-        .await
+    if !request.old_data_permit.initialized() {
+        let _wait = request.wait_for_old_data();
+        request
+            .old_data_permit
+            .get_or_init(|| old_data.acquire(operation))
+            .await;
+    }
+    if old_data_permit().is_none() {
+        return Err(old_data.pool.shed_error("old-data admission"));
+    }
+    admit_backend(operation).await.map(drop)
+}
+
+/// Lets go of the calling JSON-RPC call's backend permit before it waits for another call's read
+/// that can reach `lowest_slot`, because that call may queue for old data.
+pub(crate) fn before_shared_read(lowest_slot: u64) {
+    if let Some(request) = current_backend_request()
+        && let Some(old_data) = request.old_data.as_ref()
+        && lowest_slot < old_data.before_slot
     {
-        Some(_) => Ok(()),
-        None => Err(old_data.pool.shed_error("old-data admission")),
+        request.backend_permit().kept = None;
     }
 }
 

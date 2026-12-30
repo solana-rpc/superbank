@@ -427,6 +427,7 @@ impl LatestBlockHeightCache {
                     return Ok(height);
                 }
                 CacheRefreshRole::Waiter(notified) => {
+                    crate::admission::before_shared_read(slot);
                     notified.await;
                 }
             }

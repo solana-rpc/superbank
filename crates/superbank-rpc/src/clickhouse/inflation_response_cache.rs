@@ -366,6 +366,7 @@ impl ClickHouseClient {
             }
         };
 
+        crate::admission::before_shared_read(bounds.0);
         let result = cache.try_get_with(key.clone(), init).await;
         let evaluated = evaluated.get().cloned();
         let unstored = match result {

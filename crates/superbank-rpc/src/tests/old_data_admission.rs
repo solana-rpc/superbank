@@ -8,7 +8,7 @@ use axum::{Router, extract::Query, response::IntoResponse};
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::admission::OldDataAdmission;
+use crate::admission::{BackendAdmission, OldDataAdmission};
 
 const ADDRESS: &str = "So11111111111111111111111111111111111111112";
 const BOUNDARY: u64 = 1_000;
@@ -26,6 +26,8 @@ enum OldReads {
 struct Source {
     /// Rows the address has at or above the boundary; it always has two below.
     recent_rows: AtomicUsize,
+    /// Recent address reads wait while a test holds this for writing.
+    recent_gate: tokio::sync::RwLock<()>,
     old_reads: Mutex<OldReads>,
     old_delay: Mutex<Duration>,
     old_active: AtomicUsize,
@@ -65,10 +67,16 @@ impl Source {
             return reply.into_response();
         }
         self.queries.lock().unwrap().push(sql.clone());
+        if sql.contains("minOrNull(slot)") {
+            let mut row = vec![0]; // Not NULL.
+            row.extend_from_slice(&7u64.to_le_bytes());
+            return row.into_response();
+        }
         if !sql.contains("FROM default.gsfa") {
             return Vec::<u8>::new().into_response();
         }
         if !reads_old(&sql) {
+            let _open = self.recent_gate.read().await;
             let rows = self.recent_rows.load(Ordering::SeqCst) as u64;
             return address_rows((0..rows).map(|row| BOUNDARY + rows - 1 - row)).into_response();
         }
@@ -133,7 +141,16 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
+    /// With address pages limited, which is opt-in.
     async fn new(limit: usize, queue_timeout: Duration) -> Self {
+        Self::with_address_pages(true, limit, queue_timeout).await
+    }
+
+    async fn with_address_pages(
+        address_pages: bool,
+        limit: usize,
+        queue_timeout: Duration,
+    ) -> Self {
         let source = Arc::new(Source::default());
         let handler = source.clone();
         let app = Router::new().fallback(
@@ -154,7 +171,7 @@ impl Fixture {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut state = super::test_state_with_clickhouse_url(&url);
-        let admission = OldDataAdmission::new(limit, BOUNDARY, queue_timeout);
+        let admission = OldDataAdmission::new(limit, BOUNDARY, address_pages, queue_timeout);
         let app_state = Arc::get_mut(&mut state).unwrap();
         app_state.emit_http_errors = true;
         let client = &mut app_state.clickhouse;
@@ -177,6 +194,13 @@ impl Fixture {
 
     fn edit(&mut self) -> &mut AppState {
         Arc::get_mut(&mut self.state).expect("no call runs yet")
+    }
+
+    fn limit_backend(&mut self, limit: usize, queue_timeout: Duration) -> Arc<BackendAdmission> {
+        let backend = BackendAdmission::new(limit, queue_timeout).expect("limit is on");
+        let client = &mut self.edit().clickhouse;
+        client.set_backend_admission(Some(backend.clone()));
+        backend
     }
 
     fn free(&self) -> usize {
@@ -204,6 +228,20 @@ impl Fixture {
             .await
             .expect("call finishes")
             .unwrap()
+    }
+
+    /// `getTransaction` parameters for a signature whose slot is already cached.
+    async fn known_transaction(&self, slot: u64) -> Value {
+        let signature = signature_at(slot);
+        let bytes: [u8; 64] = bs58::decode(&signature)
+            .into_vec()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let position = crate::clickhouse::SignatureSlot { slot, slot_idx: 0 };
+        let cache = &self.state.clickhouse.signature_slot_cache;
+        cache.prime_for_tests(bytes, Some(position)).await;
+        json!([signature, {"maxSupportedTransactionVersion": 0}])
     }
 
     async fn history(&self, limit: usize) -> (StatusCode, Value) {
@@ -468,17 +506,8 @@ async fn slot_bound_methods_are_limited_below_the_boundary_only() {
 async fn get_transaction_is_limited_once_its_slot_is_known() {
     let fixture = Fixture::new(1, Duration::ZERO).await;
     let _held = fixture.hold_permit().await;
-    let cache = &fixture.state.clickhouse.signature_slot_cache;
     let read = async |slot: u64| {
-        let signature = signature_at(slot);
-        let bytes: [u8; 64] = bs58::decode(&signature)
-            .into_vec()
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let position = crate::clickhouse::SignatureSlot { slot, slot_idx: 0 };
-        cache.prime_for_tests(bytes, Some(position)).await;
-        let params = json!([signature, {"maxSupportedTransactionVersion": 0}]);
+        let params = fixture.known_transaction(slot).await;
         fixture.call("getTransaction", params).await
     };
     let (status, body) = read(BOUNDARY - 1).await;
@@ -516,4 +545,142 @@ async fn running_and_waiting_calls_are_exported() {
     drop(held);
     assert_eq!(call.await.unwrap().0, StatusCode::OK);
     assert_eq!(gauge("superbank_rpc_old_data_inflight "), 0);
+}
+
+#[tokio::test]
+async fn crossing_pages_and_an_old_lookup_do_not_hold_each_others_permits() {
+    const QUEUE: Duration = Duration::from_millis(500);
+    let mut fixture = Fixture::new(1, QUEUE).await;
+    let backend = fixture.limit_backend(2, QUEUE);
+    fixture.source.recent_rows.store(3, Ordering::SeqCst);
+
+    // Both pages hold the backend permits, and the old lookup has the old-data permit.
+    let gate = fixture.source.recent_gate.write().await;
+    let pages = [(); 2].map(|()| fixture.spawn("getSignaturesForAddress", history_params(5)));
+    eventually("both pages read recent slots", || {
+        fixture.source.address_queries().len() == 2
+    })
+    .await;
+    let oldest = fixture.spawn("getFirstAvailableBlock", json!([]));
+    eventually("the old lookup has its permit", || fixture.free() == 0).await;
+    assert_eq!(backend.semaphore().available_permits(), 0);
+    drop(gate);
+
+    for page in pages {
+        let (status, body) = page.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(slots(&body), [1_002, 1_001, 1_000, 999, 998]);
+    }
+    let (status, body) = oldest.await.unwrap();
+    assert_eq!((status, &body["result"]), (StatusCode::OK, &json!(7)));
+    assert_eq!(fixture.source.old_queries(), 2);
+    assert_eq!(fixture.free(), 1);
+    assert_eq!(backend.semaphore().available_permits(), 2);
+}
+
+#[tokio::test]
+async fn calls_that_wait_for_old_data_leave_the_backend_permits_free() {
+    let mut fixture = Fixture::new(1, LONG).await;
+    let backend = fixture.limit_backend(2, Duration::from_millis(500));
+    fixture.source.recent_rows.store(3, Ordering::SeqCst);
+    let transaction = fixture.known_transaction(BOUNDARY - 1).await;
+    for (method, params) in [
+        ("getSignaturesForAddress", history_params(5)),
+        ("getTransaction", transaction),
+        ("getFirstAvailableBlock", json!([])),
+    ] {
+        let held = fixture.hold_permit().await;
+        let waiting = [(); 2].map(|()| fixture.spawn(method, params.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // A full recent page needs a backend permit only.
+        let (status, body) = fixture.history(3).await;
+        assert_eq!(status, StatusCode::OK, "{method}: {body}");
+        assert_eq!(backend.semaphore().available_permits(), 2, "{method}");
+        assert!(waiting.iter().all(|call| !call.is_finished()), "{method}");
+        drop(held);
+        for call in waiting {
+            let (status, body) = call.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{method}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn address_pages_are_not_limited_by_default() {
+    use clap::Parser;
+    let default = {
+        let _env_lock = crate::config::ENV_TEST_LOCK.lock().expect("env lock");
+        crate::config::RpcConfig::parse_from(["superbank-rpc"]).rpc_old_data_limit_address_pages
+    };
+    let fixture = Fixture::with_address_pages(default, 1, Duration::ZERO).await;
+    fixture.source.recent_rows.store(3, Ordering::SeqCst);
+    let _held = fixture.hold_permit().await;
+
+    let (status, body) = fixture.history(5).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for sort_order in ["desc", "asc"] {
+        let params = json!([ADDRESS, {
+            "transactionDetails": "signatures", "sortOrder": sort_order, "limit": 5,
+        }]);
+        let (status, body) = fixture.call("getTransactionsForAddress", params).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let queries = fixture.source.address_queries();
+    assert_eq!(queries.len(), 3, "one query per page: {queries:?}");
+    assert!(queries.iter().all(|sql| reads_old(sql)), "{queries:?}");
+
+    // The transactions of a page are transaction data, so loading old ones is limited.
+    let full = json!([ADDRESS, {
+        "transactionDetails": "full", "limit": 5, "maxSupportedTransactionVersion": 0,
+    }]);
+    let (status, body) = fixture.call("getTransactionsForAddress", full).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+#[tokio::test]
+async fn a_call_that_joins_an_old_lookup_holds_no_backend_permit() {
+    let mut fixture = Fixture::with_address_pages(false, 0, LONG).await;
+    let backend = fixture.limit_backend(2, LONG);
+    let schedule = fixture.state.epoch_schedule.clone();
+    let old_data = OldDataAdmission::new(1, u64::MAX, false, LONG).unwrap();
+    fixture
+        .edit()
+        .clickhouse
+        .enable_inflation_response_cache(1 << 20, LONG, 0);
+    let held = old_data.semaphore().clone().acquire_owned().await.unwrap();
+    // The second call joins the lookup of the first, which waits for old data.
+    let calls = [(); 2].map(|()| {
+        let (state, schedule) = (fixture.state.clone(), schedule.clone());
+        let (backend, old_data) = (backend.clone(), old_data.clone());
+        tokio::spawn(crate::admission::backend_request_scope(
+            Some(backend),
+            Some(old_data),
+            async move {
+                crate::admission::admit_backend("earlier_read").await?;
+                let tip_reached = async |_| true;
+                let client = &state.clickhouse;
+                client
+                    .get_inflation_rewards_cached(&[[1; 32]], 1, &schedule, || (), tip_reached)
+                    .await
+                    .map(drop)
+            },
+        ))
+    });
+    eventually("both calls let go of their backend permits", || {
+        backend.semaphore().available_permits() == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(backend.semaphore().available_permits(), 2);
+    assert!(calls.iter().all(|call| !call.is_finished()));
+    drop(held);
+    for call in calls {
+        // The stand-in has no epoch rows; only that the lookup ends matters here.
+        let _ = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .expect("call finishes")
+            .unwrap();
+    }
+    assert_eq!(backend.semaphore().available_permits(), 2);
+    assert_eq!(old_data.in_use(), 0);
 }

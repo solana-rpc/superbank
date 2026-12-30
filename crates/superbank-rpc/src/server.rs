@@ -312,12 +312,15 @@ fn old_data_admission(args: &RpcConfig) -> RpcResult<Option<Arc<OldDataAdmission
         ));
     }
     let queue_timeout = Duration::from_millis(args.rpc_old_data_queue_timeout_ms);
-    let Some(admission) = OldDataAdmission::new(limit, before_slot, queue_timeout) else {
+    let address_pages = args.rpc_old_data_limit_address_pages;
+    let Some(admission) = OldDataAdmission::new(limit, before_slot, address_pages, queue_timeout)
+    else {
         return Ok(None);
     };
     info!(
         limit,
         before_slot,
+        address_pages,
         queue_timeout_ms = args.rpc_old_data_queue_timeout_ms,
         "JSON-RPC old-data admission enabled"
     );
@@ -343,9 +346,14 @@ fn old_data_admission(args: &RpcConfig) -> RpcResult<Option<Arc<OldDataAdmission
             "RPC_OLD_DATA_QUEUE_TIMEOUT_MS should remain below CLICKHOUSE_QUERY_TIMEOUT_MS"
         );
     }
-    if args.clickhouse_gsfa_inline_cursor || args.clickhouse_get_transaction_single_round_trip {
+    if args.clickhouse_get_transaction_single_round_trip {
         warn!(
-            "RPC_OLD_DATA_CONCURRENCY_LIMIT turns off CLICKHOUSE_GSFA_INLINE_CURSOR and CLICKHOUSE_GET_TRANSACTION_SINGLE_ROUND_TRIP: their combined queries hide the slot that classifies a read"
+            "RPC_OLD_DATA_CONCURRENCY_LIMIT turns off CLICKHOUSE_GET_TRANSACTION_SINGLE_ROUND_TRIP: its combined query hides the slot that classifies a read"
+        );
+    }
+    if address_pages && args.clickhouse_gsfa_inline_cursor {
+        warn!(
+            "RPC_OLD_DATA_LIMIT_ADDRESS_PAGES turns off CLICKHOUSE_GSFA_INLINE_CURSOR: its combined query hides the slot that classifies a read"
         );
     }
     Ok(Some(admission))
@@ -541,8 +549,10 @@ pub async fn run_server(args: RpcConfig) -> RpcResult<()> {
     clickhouse.set_transactions_for_address_block_time_slot_bounds_min_slot(
         args.clickhouse_transactions_for_address_block_time_slot_bounds_min_slot,
     );
-    clickhouse
-        .set_gsfa_inline_cursor(args.clickhouse_gsfa_inline_cursor && old_data_admission.is_none());
+    let limits_address_pages = old_data_admission
+        .as_ref()
+        .is_some_and(|admission| admission.limits_address_pages());
+    clickhouse.set_gsfa_inline_cursor(args.clickhouse_gsfa_inline_cursor && !limits_address_pages);
     clickhouse.set_backend_admission(backend_admission(&args));
     if let Some(admission) = old_data_admission.as_ref() {
         metrics::watch_old_data_admission(admission.clone());

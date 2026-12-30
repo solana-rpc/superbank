@@ -370,8 +370,9 @@ impl ClickHouseClient {
         }
     }
 
-    /// One page. Under an old-data limit, a descending page that can cross the boundary is read
-    /// in two parts, and only the older part, when the page still needs it, takes a permit.
+    /// One page. Under an old-data limit on address pages, a descending page that can cross the
+    /// boundary is read in two parts, and only the older part, when the page still needs it,
+    /// takes a permit.
     pub async fn get_transactions_for_address_signatures(
         &self,
         query: &TransactionsForAddressQuery,
@@ -381,7 +382,7 @@ impl ClickHouseClient {
         let page = async |query: &TransactionsForAddressQuery| {
             Box::pin(self.read_transactions_for_address_page(query)).await
         };
-        let Some(before_slot) = self.old_data_before_slot() else {
+        let Some(before_slot) = self.address_page_split_slot() else {
             return page(query).await;
         };
         match transactions_page_reach(query, before_slot) {

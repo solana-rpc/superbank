@@ -1405,6 +1405,8 @@ impl ClickHouseClient {
         fut: impl std::future::Future<Output = ProcessingResult<T>>,
     ) -> ProcessingResult<T> {
         self.with_operation_timeout_duration(operation, timeout, async {
+            // Kept for the whole read, so that nothing inside waits for it with an HTTP permit.
+            let _backend = self.admit_backend(operation).await?;
             let _permit = self.acquire_http_query_permit().await?;
             fut.await
         })
@@ -1434,7 +1436,9 @@ impl ClickHouseClient {
         // timeout future pointer-sized in its caller.
         let outermost = OPERATION_TIMEOUT_SCOPE.try_with(|_| ()).is_err();
         let fut = Box::pin(OPERATION_TIMEOUT_SCOPE.scope((), async {
-            let _backend = self.admit_backend(operation).await?;
+            // Only the call keeps the permit: `fut` can still wait for old data, which lets go
+            // of it.
+            self.admit_backend(operation).await?;
             fut.await
         }));
         match tokio::time::timeout(timeout, super::read_query::admission::scope(fut)).await {
@@ -1486,10 +1490,10 @@ impl ClickHouseClient {
         crate::admission::admit_old_data(operation, lowest_slot).await
     }
 
-    /// The slot to split an address page at, when this client's reads have an old-data limit.
-    pub(super) fn old_data_before_slot(&self) -> Option<u64> {
+    /// The slot to split an address page at, when an old-data limit covers this client's pages.
+    pub(super) fn address_page_split_slot(&self) -> Option<u64> {
         (self.read_endpoint.target() == "primary")
-            .then(crate::admission::old_data_before_slot)
+            .then(crate::admission::address_page_split_slot)
             .flatten()
     }
 

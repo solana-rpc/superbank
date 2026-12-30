@@ -78,7 +78,7 @@ export default {
         opt('RPC_OLD_DATA_CONCURRENCY_LIMIT', {
           type: 'usize',
           default: '0',
-          text: 'Maximum JSON-RPC calls that read old data from source ClickHouse at once, so they cannot starve reads of recent data. `0` turns the limit off. The limit is per process. While it is on, `CLICKHOUSE_GSFA_INLINE_CURSOR` and `CLICKHOUSE_GET_TRANSACTION_SINGLE_ROUND_TRIP` are turned off.',
+          text: 'Maximum JSON-RPC calls that read old data from source ClickHouse at once, so they cannot starve reads of recent data. `0` turns the limit off. The limit is per process. While it is on, `CLICKHOUSE_GET_TRANSACTION_SINGLE_ROUND_TRIP` is turned off.',
           relations: [
             { type: 'requires', to: 'RPC_OLD_DATA_BEFORE_SLOT' },
             { type: 'see', to: 'RPC_BACKEND_CONCURRENCY_LIMIT' },
@@ -89,6 +89,12 @@ export default {
           type: 'u64 (slot)',
           default: '0',
           text: 'Slots below this one are old data. Startup fails when only one of this and the limit is set.',
+          relations: [{ type: 'requires', to: 'RPC_OLD_DATA_CONCURRENCY_LIMIT' }],
+        }),
+        opt('RPC_OLD_DATA_LIMIT_ADDRESS_PAGES', {
+          type: 'bool',
+          default: 'false',
+          text: 'Also count `getSignaturesForAddress` and `getTransactionsForAddress` address pages against the old-data limit, for address tables that keep old data on slow storage. While it is on, `CLICKHOUSE_GSFA_INLINE_CURSOR` is turned off.',
           relations: [{ type: 'requires', to: 'RPC_OLD_DATA_CONCURRENCY_LIMIT' }],
         }),
         opt('RPC_OLD_DATA_QUEUE_TIMEOUT_MS', {

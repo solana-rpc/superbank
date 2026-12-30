@@ -883,8 +883,9 @@ impl ClickHouseClient {
         Ok((merge_hot_signature_records(records, limit), timings))
     }
 
-    /// One newest-first page. Under an old-data limit, a page that can cross the boundary is read
-    /// in two parts, and only the older part, when the page still needs it, takes a permit.
+    /// One newest-first page. Under an old-data limit on address pages, a page that can cross the
+    /// boundary is read in two parts, and only the older part, when the page still needs it,
+    /// takes a permit.
     pub(crate) async fn get_signatures_for_address_with_positions(
         &self,
         address: &str,
@@ -897,7 +898,7 @@ impl ClickHouseClient {
         let page = |limit, before, until| {
             Box::pin(self.read_signatures_for_address_page(address, limit, before, until))
         };
-        let Some(before_slot) = self.old_data_before_slot() else {
+        let Some(before_slot) = self.address_page_split_slot() else {
             return page(limit, before_pos, until_pos).await;
         };
         let reach = match signatures_page_reach(before_pos, until_pos, before_slot) {

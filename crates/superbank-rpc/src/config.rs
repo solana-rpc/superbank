@@ -99,6 +99,16 @@ pub struct RpcConfig {
     #[arg(long, env = "RPC_OLD_DATA_BEFORE_SLOT", default_value_t = 0)]
     pub(crate) rpc_old_data_before_slot: u64,
 
+    /// Count pages of an address's history (getSignaturesForAddress, getTransactionsForAddress)
+    /// against RPC_OLD_DATA_CONCURRENCY_LIMIT; for address tables that keep old data on slow
+    /// storage.
+    #[arg(
+        long,
+        env = "RPC_OLD_DATA_LIMIT_ADDRESS_PAGES",
+        default_value_t = false
+    )]
+    pub(crate) rpc_old_data_limit_address_pages: bool,
+
     /// Longest wait for an old-data permit before the read is shed (milliseconds).
     #[arg(long, env = "RPC_OLD_DATA_QUEUE_TIMEOUT_MS", default_value_t = 250)]
     pub(crate) rpc_old_data_queue_timeout_ms: u64,
@@ -1666,13 +1676,16 @@ mod config_tests {
         let cfg = RpcConfig::parse_from(["superbank-rpc"]);
         assert_eq!(cfg.rpc_old_data_concurrency_limit, 0);
         assert_eq!(cfg.rpc_old_data_before_slot, 0);
+        assert!(!cfg.rpc_old_data_limit_address_pages);
         assert_eq!(cfg.rpc_old_data_queue_timeout_ms, 250);
 
         let _limit = EnvVarGuard::set("RPC_OLD_DATA_CONCURRENCY_LIMIT", "4");
         let _slot = EnvVarGuard::set("RPC_OLD_DATA_BEFORE_SLOT", "1000");
+        let _pages = EnvVarGuard::set("RPC_OLD_DATA_LIMIT_ADDRESS_PAGES", "true");
         let cfg = RpcConfig::parse_from(["superbank-rpc", "--rpc-old-data-queue-timeout-ms", "50"]);
         assert_eq!(cfg.rpc_old_data_concurrency_limit, 4);
         assert_eq!(cfg.rpc_old_data_before_slot, 1000);
+        assert!(cfg.rpc_old_data_limit_address_pages);
         assert_eq!(cfg.rpc_old_data_queue_timeout_ms, 50);
     }
 

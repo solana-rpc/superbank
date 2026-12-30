@@ -237,9 +237,9 @@ async fn non_primary_lanes_are_never_admitted() {
 
 #[tokio::test]
 async fn old_data_limit_works_without_a_backend_limit_and_only_below_the_boundary() {
-    assert!(OldDataAdmission::new(0, 100, QUEUE_TIMEOUT).is_none());
-    assert!(OldDataAdmission::new(1, 0, QUEUE_TIMEOUT).is_none());
-    let old_data = OldDataAdmission::new(1, 100, QUEUE_TIMEOUT).unwrap();
+    assert!(OldDataAdmission::new(0, 100, true, QUEUE_TIMEOUT).is_none());
+    assert!(OldDataAdmission::new(1, 0, true, QUEUE_TIMEOUT).is_none());
+    let old_data = OldDataAdmission::new(1, 100, true, QUEUE_TIMEOUT).unwrap();
     let held = backend_request_scope(None, Some(old_data.clone()), async {
         assert!(admit_backend("op").await.unwrap().is_none());
         admit_old_data("op", 100).await.unwrap();
@@ -268,5 +268,52 @@ async fn old_data_limit_works_without_a_backend_limit_and_only_below_the_boundar
     assert_eq!(old_data.in_use(), 0);
     // Outside a JSON-RPC call the limit does not apply.
     admit_old_data("op", 0).await.unwrap();
-    assert!(old_data_before_slot().is_none());
+    assert!(address_page_split_slot().is_none());
+}
+
+#[tokio::test]
+async fn a_wait_for_old_data_lets_go_of_the_backend_permit() {
+    const LONG: Duration = Duration::from_secs(30);
+    let backend = BackendAdmission::new(1, LONG).unwrap();
+    let old_data = OldDataAdmission::new(1, 100, false, LONG).unwrap();
+    let client = source_client(Some(backend.clone()));
+    let free = || backend.semaphore().available_permits();
+    let held = old_data.semaphore().clone().acquire_owned().await.unwrap();
+    backend_request_scope(Some(backend.clone()), Some(old_data.clone()), async {
+        // As getTransaction does: the wait is inside an operation that has the permit.
+        let read = client.with_operation_timeout("op", async {
+            assert_eq!(free(), 0);
+            admit_old_data("op", 99).await?;
+            assert_eq!((free(), old_data.in_use()), (0, 1), "takes it back");
+            Ok(())
+        });
+        let mut read = std::pin::pin!(read);
+        let wait = Duration::from_millis(20);
+        assert!(tokio::time::timeout(wait, &mut read).await.is_err());
+        assert_eq!(free(), 1, "a waiting call holds none");
+        // Another read of the call may run meanwhile, but the call does not keep its permit.
+        let other = admit_backend("other").await.unwrap().unwrap();
+        assert_eq!(free(), 0);
+        drop(other);
+        assert_eq!(free(), 1);
+        drop(held);
+        read.await.unwrap();
+        assert_eq!(free(), 0, "the call keeps its permit again");
+    })
+    .await;
+    assert_eq!((free(), old_data.in_use()), (1, 0));
+
+    // A cancelled wait leaves the call able to keep a permit.
+    let _held = old_data.semaphore().clone().acquire_owned().await.unwrap();
+    backend_request_scope(Some(backend.clone()), Some(old_data.clone()), async {
+        let wait = tokio::time::timeout(Duration::from_millis(20), admit_old_data("op", 99));
+        assert!(wait.await.is_err());
+        admit_backend("op").await.unwrap();
+        assert_eq!(free(), 0);
+        before_shared_read(100);
+        assert_eq!(free(), 0, "a shared read of recent data does not wait");
+        before_shared_read(99);
+        assert_eq!(free(), 1);
+    })
+    .await;
 }
