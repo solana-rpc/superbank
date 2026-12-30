@@ -317,3 +317,29 @@ async fn a_wait_for_old_data_lets_go_of_the_backend_permit() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn reads_that_wait_for_old_data_together_take_one_backend_permit() {
+    const LONG: Duration = Duration::from_secs(30);
+    let backend = BackendAdmission::new(1, LONG).unwrap();
+    let old_data = OldDataAdmission::new(1, 100, false, LONG).unwrap();
+    let held = old_data.semaphore().clone().acquire_owned().await.unwrap();
+    // As getBlock does with metadata and transactions.
+    backend_request_scope(Some(backend.clone()), Some(old_data.clone()), async {
+        let (first, second, ()) = tokio::join!(
+            admit_old_data("sibling_a", 99),
+            admit_old_data("sibling_b", 99),
+            async { drop(held) },
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(backend.semaphore().available_permits(), 0);
+    })
+    .await;
+    let admitted = |operation: &str| {
+        exported_value(&format!(
+            "superbank_rpc_backend_admission_total{{operation=\"{operation}\",outcome=\"admitted\"}}"
+        ))
+    };
+    assert_eq!(admitted("sibling_a") + admitted("sibling_b"), 1.0);
+}

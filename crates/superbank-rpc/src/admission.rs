@@ -250,8 +250,15 @@ impl BackendRequest {
             return Some(None);
         }
         let permit = state.live.upgrade()?;
-        state.keep(&permit);
+        self.keep(&mut state, &permit);
         Some(Some(permit))
+    }
+
+    fn keep(&self, state: &mut BackendPermit, permit: &Arc<OwnedSemaphorePermit>) {
+        // A wait whose answer is known no longer blocks, even if its read has not resumed.
+        let waits = state.old_data_waits > 0 && !self.old_data_permit.initialized();
+        state.live = Arc::downgrade(permit);
+        state.kept = (!waits).then(|| permit.clone());
     }
 
     /// Lets go of the backend permit until the returned guard drops.
@@ -260,13 +267,6 @@ impl BackendRequest {
         state.old_data_waits += 1;
         state.kept = None;
         OldDataWait(self)
-    }
-}
-
-impl BackendPermit {
-    fn keep(&mut self, permit: &Arc<OwnedSemaphorePermit>) {
-        self.live = Arc::downgrade(permit);
-        self.kept = (self.old_data_waits == 0).then(|| permit.clone());
     }
 }
 
@@ -334,7 +334,7 @@ pub(crate) async fn admit_backend(
             let permit = admission.acquire(operation).await;
             let mut state = request.backend_permit();
             match &permit {
-                Some(permit) => state.keep(permit),
+                Some(permit) => request.keep(&mut state, permit),
                 None => state.shed = true,
             }
             permit
