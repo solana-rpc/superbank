@@ -402,6 +402,8 @@ cargo run -p superbank -- --config path/to/superbank.yaml
 - Bigtable slot lists do not require `RPC_URL` because slots are explicit.
 - Superbank forces `async_insert=0` by default for ClickHouse writes; enable `--clickhouse-async-insert`
   only when your ClickHouse profile and dependent materialized views support it.
+- Superbank sends `network_compression_method=LZ4` with every ClickHouse query and insert, because its
+  client only decodes LZ4 and ClickHouse 26.9 and newer default to ZSTD.
 
 ## Agave 4.3 archive regression
 

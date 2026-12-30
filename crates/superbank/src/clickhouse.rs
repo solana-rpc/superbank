@@ -167,6 +167,8 @@ impl InsertTables {
     }
 }
 
+/// Asks for LZ4 responses, the only codec this client decodes. The server picks the codec, and
+/// ClickHouse 26.9 changed its default from LZ4 to ZSTD.
 pub(crate) fn build_clickhouse_client(args: &Args) -> ClickHouseClient {
     let mut client = ClickHouseClient::default()
         .with_url(&args.clickhouse_url)
@@ -178,7 +180,8 @@ pub(crate) fn build_clickhouse_client(args: &Args) -> ClickHouseClient {
             } else {
                 "0"
             },
-        );
+        )
+        .with_setting("network_compression_method", "LZ4");
 
     if !args.clickhouse_user.is_empty() {
         client = client.with_user(&args.clickhouse_user);

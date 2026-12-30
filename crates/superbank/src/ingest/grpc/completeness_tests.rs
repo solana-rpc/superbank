@@ -274,6 +274,97 @@ async fn rejection_does_not_write_and_complete_replay_preserves_flush_order() {
     server.abort();
 }
 
+/// The production client with compression on. Workspace test builds enable the `clickhouse` crate's
+/// `test-util` feature, which turns it off by default.
+fn compressed_client(args: &Args) -> ClickHouseClient {
+    crate::clickhouse::build_clickhouse_client(args).with_compression(clickhouse::Compression::Lz4)
+}
+
+#[tokio::test]
+async fn first_insert_asks_for_lz4_responses() {
+    use axum::{Router, http::Uri};
+    use tokio::{net::TcpListener, sync::mpsc};
+    metrics::force_init("grpc", None);
+    let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+    let app = Router::new().fallback(move |uri: Uri| {
+        let request_tx = request_tx.clone();
+        async move { request_tx.send(uri.to_string()).unwrap() }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut args = crate::cli::test_args();
+    args.clickhouse_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // The empty reply is not a valid table schema; only the request matters here.
+    let mut rows = buffered_rows();
+    buffer_block(&mut rows, complete_block(42)).unwrap();
+    let client = compressed_client(&args);
+    let tables = InsertTables::from_args(&args);
+    assert!(rows.flush(&client, &tables).await.is_err());
+    server.abort();
+
+    let request = request_rx.try_recv().unwrap();
+    assert!(request.contains("compress=1"), "{request}");
+    assert!(
+        request.contains("network_compression_method=LZ4"),
+        "{request}"
+    );
+}
+
+/// Servers before ClickHouse 26.9 always answer in LZ4, so use a newer one to exercise the setting.
+#[tokio::test]
+#[ignore = "requires SUPERBANK_INGEST_CLICKHOUSE_TEST_URL pointing to a disposable ClickHouse"]
+async fn first_insert_works_with_default_settings_clickhouse() {
+    metrics::force_init("grpc", None);
+    let mut args = crate::cli::test_args();
+    args.clickhouse_url = std::env::var("SUPERBANK_INGEST_CLICKHOUSE_TEST_URL")
+        .expect("set SUPERBANK_INGEST_CLICKHOUSE_TEST_URL");
+    // Uncompressed, so the fixture does not depend on the setting under test.
+    let admin = crate::clickhouse::build_clickhouse_client(&args)
+        .with_compression(clickhouse::Compression::None);
+    let execute = async |sql: String| admin.query(&sql).execute().await.expect(&sql);
+    let database = format!(
+        "first_insert_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+    execute(format!("CREATE DATABASE {database}")).await;
+    for ddl in [
+        include_str!("../../../../../ddl/local/transactions.sql"),
+        include_str!("../../../../../ddl/local/blocks_metadata.sql"),
+        include_str!("../../../../../ddl/local/entries.sql"),
+    ] {
+        for statement in ddl
+            .replace("default.", &format!("{database}."))
+            .split(";\n")
+        {
+            if !statement.trim().is_empty() {
+                execute(statement.to_string()).await;
+            }
+        }
+    }
+
+    let tables = InsertTables {
+        transactions_table: format!("{database}.transactions"),
+        blocks_table: format!("{database}.blocks_metadata"),
+        entries_table: Some(format!("{database}.entries")),
+    };
+    let mut rows = buffered_rows();
+    buffer_block(&mut rows, complete_block(42)).unwrap();
+    let flushed = rows.flush(&compressed_client(&args), &tables).await;
+    let mut counts = Vec::new();
+    for table in ["transactions", "blocks_metadata", "entries"] {
+        let count = admin.query(&format!("SELECT count() FROM {database}.{table}"));
+        counts.push(count.fetch_one::<u64>().await.expect("count rows"));
+    }
+    execute(format!("DROP DATABASE {database}")).await;
+    assert!(flushed.is_ok(), "{flushed:?}");
+    assert_eq!(counts, [2, 1, 3]);
+}
+
 #[tokio::test]
 async fn early_footer_and_winner_cannot_write_incomplete_data_or_a_losing_bank() {
     use axum::{Router, body::Body, extract::Request};
