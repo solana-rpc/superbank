@@ -211,10 +211,13 @@ impl ReadEndpoint {
         // No discovery, probes, or IO on the ready query path.
         self.verifier.require_ready()?;
         let deadline = Instant::now() + self.timeout;
-        let backend = if self.reads_source() {
-            crate::admission::admit_backend(operation).await?
+        let (backend, old_data) = if self.reads_source() {
+            (
+                crate::admission::admit_backend(operation).await?,
+                crate::admission::old_data_permit(),
+            )
         } else {
-            None
+            (None, None)
         };
         let permit = tokio::time::timeout_at(deadline, self.admission.clone().acquire_owned())
             .await
@@ -226,10 +229,10 @@ impl ReadEndpoint {
             self.verifier
                 .arm_ready(id.clone(), permit, operation, self.target, max_execution)?;
         let mut workflow = admission::current();
-        if let Some(backend) = backend
-            && !workflow.iter().any(|lease| Arc::ptr_eq(lease, &backend))
-        {
-            workflow.push(backend);
+        for request in backend.into_iter().chain(old_data) {
+            if !workflow.iter().any(|lease| Arc::ptr_eq(lease, &request)) {
+                workflow.push(request);
+            }
         }
         guard.retain_workflow(workflow);
         if !self.retain_until_verified {

@@ -19,6 +19,7 @@ use crate::processing::{ProcessingError, ProcessingResult};
 use super::QueryFreshnessClass;
 use super::cache::SignatureBytes;
 use super::client::{ClickHouseClient, execute_shard_tcp_query_block};
+use super::old_data::{OldDataReach, signatures_page_reach};
 use super::queries::{build_hot_position_pagination_clauses, build_pagination_clauses};
 use super::read_query::admission;
 use super::sharding::{ShardTarget, ShardTopology};
@@ -882,7 +883,55 @@ impl ClickHouseClient {
         Ok((merge_hot_signature_records(records, limit), timings))
     }
 
+    /// One newest-first page. Under an old-data limit on address pages, a page that can cross the
+    /// boundary is read in two parts, and only the older part, when the page still needs it,
+    /// takes a permit.
     pub(crate) async fn get_signatures_for_address_with_positions(
+        &self,
+        address: &str,
+        limit: u64,
+        before_pos: Option<SlotBoundary>,
+        until_pos: Option<SlotBoundary>,
+    ) -> ProcessingResult<(Vec<SignatureRecord>, QueryTimings)> {
+        const OPERATION: &str = "get_signatures_for_address_with_positions";
+        // Boxed, because each await below would otherwise hold its own copy of a large future.
+        let page = |limit, before, until| {
+            Box::pin(self.read_signatures_for_address_page(address, limit, before, until))
+        };
+        let Some(before_slot) = self.address_page_split_slot() else {
+            return page(limit, before_pos, until_pos).await;
+        };
+        let reach = match signatures_page_reach(before_pos, until_pos, before_slot) {
+            // A short recent part would start a transaction-table scan of its own.
+            OldDataReach::Crosses if gsfa_fallback_mode() != GsfaFallbackMode::Disabled => {
+                OldDataReach::Old
+            }
+            reach => reach,
+        };
+        match reach {
+            OldDataReach::Recent => page(limit, before_pos, until_pos).await,
+            OldDataReach::Old => {
+                self.admit_old_data(OPERATION, 0).await?;
+                page(limit, before_pos, until_pos).await
+            }
+            OldDataReach::Crosses => {
+                // The bound is exclusive, so the recent part starts at `before_slot` itself.
+                let recent_until = Some(SlotBoundary::Slot(before_slot - 1));
+                let (mut records, mut timings) = page(limit, before_pos, recent_until).await?;
+                let missing = limit.saturating_sub(records.len() as u64);
+                if missing > 0 {
+                    self.admit_old_data(OPERATION, 0).await?;
+                    let old_before = Some(SlotBoundary::Slot(before_slot));
+                    let (older, older_timings) = page(missing, old_before, until_pos).await?;
+                    records.extend(older);
+                    timings.add(older_timings);
+                }
+                Ok((records, timings))
+            }
+        }
+    }
+
+    async fn read_signatures_for_address_page(
         &self,
         address: &str,
         limit: u64,

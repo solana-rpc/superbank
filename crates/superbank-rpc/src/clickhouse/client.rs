@@ -449,6 +449,8 @@ pub struct ClickHouseClient {
     pub(crate) http_query_sem: Arc<Semaphore>,
     /// `RPC_BACKEND_CONCURRENCY_LIMIT`; JSON-RPC dispatch admits each call against it.
     pub(crate) backend_admission: Option<Arc<crate::admission::BackendAdmission>>,
+    /// `RPC_OLD_DATA_CONCURRENCY_LIMIT`; applied like `backend_admission`.
+    pub(crate) old_data_admission: Option<Arc<crate::admission::OldDataAdmission>>,
     pub(crate) tcp_pool_min: usize,
     pub(crate) tcp_pool_max: usize,
     pub(crate) in_clause_chunk: usize,
@@ -975,6 +977,7 @@ impl ClickHouseClient {
             fanout_sem: Arc::new(Semaphore::new(fanout_concurrency.max(1))),
             http_query_sem: Arc::new(Semaphore::new(http_concurrency.max(1))),
             backend_admission: None,
+            old_data_admission: None,
             tcp_pool_max: tcp_pool_max.max(1),
             tcp_pool_min: tcp_pool_min.min(tcp_pool_max.max(1)),
             in_clause_chunk: in_clause_chunk.max(1),
@@ -1402,6 +1405,8 @@ impl ClickHouseClient {
         fut: impl std::future::Future<Output = ProcessingResult<T>>,
     ) -> ProcessingResult<T> {
         self.with_operation_timeout_duration(operation, timeout, async {
+            // Kept for the whole read, so that nothing inside waits for it with an HTTP permit.
+            let _backend = self.admit_backend(operation).await?;
             let _permit = self.acquire_http_query_permit().await?;
             fut.await
         })
@@ -1431,7 +1436,9 @@ impl ClickHouseClient {
         // timeout future pointer-sized in its caller.
         let outermost = OPERATION_TIMEOUT_SCOPE.try_with(|_| ()).is_err();
         let fut = Box::pin(OPERATION_TIMEOUT_SCOPE.scope((), async {
-            let _backend = self.admit_backend(operation).await?;
+            // Only the call keeps the permit: `fut` can still wait for old data, which lets go
+            // of it.
+            self.admit_backend(operation).await?;
             fut.await
         }));
         match tokio::time::timeout(timeout, super::read_query::admission::scope(fut)).await {
@@ -1469,6 +1476,32 @@ impl ClickHouseClient {
             super::read_query::admission::register(lease);
         }
         Ok(lease)
+    }
+
+    /// Admits the calling JSON-RPC call before a primary read that can reach `lowest_slot`.
+    pub(super) async fn admit_old_data(
+        &self,
+        operation: &'static str,
+        lowest_slot: u64,
+    ) -> ProcessingResult<()> {
+        if self.read_endpoint.target() != "primary" {
+            return Ok(());
+        }
+        crate::admission::admit_old_data(operation, lowest_slot).await
+    }
+
+    /// The slot to split an address page at, when an old-data limit covers this client's pages.
+    pub(super) fn address_page_split_slot(&self) -> Option<u64> {
+        (self.read_endpoint.target() == "primary")
+            .then(crate::admission::address_page_split_slot)
+            .flatten()
+    }
+
+    pub(crate) fn set_old_data_admission(
+        &mut self,
+        admission: Option<Arc<crate::admission::OldDataAdmission>>,
+    ) {
+        self.old_data_admission = admission;
     }
 
     pub(crate) fn set_backend_admission(

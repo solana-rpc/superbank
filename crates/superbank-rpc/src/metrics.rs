@@ -7,8 +7,8 @@ use std::fmt;
 use std::future::Future;
 #[cfg(feature = "grpc-head-cache")]
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use axum::http::{StatusCode, header};
@@ -26,6 +26,7 @@ use prometheus_client::registry::Registry;
 use prometheus_client_derive_encode::EncodeLabelSet;
 use tracing::warn;
 
+use crate::admission::OldDataAdmission;
 use crate::hydration_admission::HydrationAdmission;
 
 /// Global metrics registry and collectors used by the RPC service.
@@ -829,6 +830,12 @@ pub struct Metrics {
     rpc_admission_inflight: Gauge,
     rpc_backend_admission: Family<BackendAdmissionLabels, Counter>,
     rpc_backend_admission_wait_seconds: Histogram,
+    rpc_old_data_admission: Family<BackendAdmissionLabels, Counter>,
+    rpc_old_data_admission_wait_seconds: Histogram,
+    rpc_old_data_inflight: Gauge,
+    rpc_old_data_waiters: Gauge,
+    /// The old-data permits, read at scrape time for `rpc_old_data_inflight`.
+    old_data_admission: OnceLock<Arc<OldDataAdmission>>,
     rpc_timeouts: Family<MethodLabels, Counter>,
     hydration_abandoned: Family<HydrationAbandonedLabels, Counter>,
     hydration_abandoned_cpu_seconds: Family<HydrationAbandonedCpuLabels, Counter<f64, AtomicU64>>,
@@ -1067,6 +1074,10 @@ impl Metrics {
         let rpc_admission_inflight = Gauge::default();
         let rpc_backend_admission = Family::default();
         let rpc_backend_admission_wait_seconds = serving_latency_histogram();
+        let rpc_old_data_admission = Family::default();
+        let rpc_old_data_admission_wait_seconds = serving_latency_histogram();
+        let rpc_old_data_inflight = Gauge::default();
+        let rpc_old_data_waiters = Gauge::default();
         let rpc_timeouts = Family::default();
         let hydration_abandoned = Family::default();
         let hydration_abandoned_cpu_seconds = Family::default();
@@ -1331,6 +1342,26 @@ impl Metrics {
             "rpc_backend_admission_wait_seconds",
             "Time a JSON-RPC call waited for an RPC_BACKEND_CONCURRENCY_LIMIT permit, including shed waits",
             rpc_backend_admission_wait_seconds.clone(),
+        );
+        registry.register(
+            "rpc_old_data_admission",
+            "JSON-RPC calls admitted to or shed from old data by RPC_OLD_DATA_CONCURRENCY_LIMIT, by the operation that asked first",
+            rpc_old_data_admission.clone(),
+        );
+        registry.register(
+            "rpc_old_data_admission_wait_seconds",
+            "Time a JSON-RPC call waited for an RPC_OLD_DATA_CONCURRENCY_LIMIT permit, including shed waits",
+            rpc_old_data_admission_wait_seconds.clone(),
+        );
+        registry.register(
+            "rpc_old_data_inflight",
+            "RPC_OLD_DATA_CONCURRENCY_LIMIT permits held at scrape time, including by abandoned reads",
+            rpc_old_data_inflight.clone(),
+        );
+        registry.register(
+            "rpc_old_data_waiters",
+            "JSON-RPC calls waiting for an RPC_OLD_DATA_CONCURRENCY_LIMIT permit",
+            rpc_old_data_waiters.clone(),
         );
         registry.register(
             "rpc_timeouts",
@@ -2100,6 +2131,11 @@ impl Metrics {
             rpc_admission_inflight,
             rpc_backend_admission,
             rpc_backend_admission_wait_seconds,
+            rpc_old_data_admission,
+            rpc_old_data_admission_wait_seconds,
+            rpc_old_data_inflight,
+            rpc_old_data_waiters,
+            old_data_admission: OnceLock::new(),
             rpc_timeouts,
             hydration_abandoned,
             hydration_abandoned_cpu_seconds,
@@ -2656,6 +2692,19 @@ impl Metrics {
             .observe(waited.as_secs_f64());
     }
 
+    fn old_data_admission(
+        &self,
+        operation: &'static str,
+        outcome: &'static str,
+        waited: std::time::Duration,
+    ) {
+        self.rpc_old_data_admission
+            .get_or_create(&BackendAdmissionLabels { operation, outcome })
+            .inc();
+        self.rpc_old_data_admission_wait_seconds
+            .observe(waited.as_secs_f64());
+    }
+
     pub fn inflation_reward_rejection(&self, reason: &str) {
         let labels = Self::current_batch_reject_labels(reason);
         self.inflation_reward_rejections
@@ -2805,10 +2854,19 @@ impl Metrics {
 
     pub fn export(&self) -> Result<Vec<u8>, String> {
         self.refresh_hydration_permits_in_use();
+        self.refresh_old_data_inflight();
         let mut buffer = String::new();
         encode(&mut buffer, &self.registry)
             .map_err(|e| format!("failed to encode metrics: {e}"))?;
         Ok(buffer.into_bytes())
+    }
+
+    /// Reads the permits in use from the pool, so abandoned reads that still hold one count.
+    fn refresh_old_data_inflight(&self) {
+        if let Some(admission) = self.old_data_admission.get() {
+            self.rpc_old_data_inflight
+                .set(i64::try_from(admission.in_use()).unwrap_or(i64::MAX));
+        }
     }
 
     fn watch_hydration_permits(&self, hydration: HydrationAdmission) {
@@ -2942,6 +3000,36 @@ pub(crate) fn backend_admission(
     waited: std::time::Duration,
 ) {
     metrics().backend_admission(operation, outcome, waited);
+}
+
+/// `outcome` is `admitted` or `shed`.
+pub(crate) fn old_data_admission(
+    operation: &'static str,
+    outcome: &'static str,
+    waited: std::time::Duration,
+) {
+    metrics().old_data_admission(operation, outcome, waited);
+}
+
+/// Exports the permits in use of the old-data limit. Only the first call takes effect.
+pub(crate) fn watch_old_data_admission(admission: Arc<OldDataAdmission>) {
+    let _ = metrics().old_data_admission.set(admission);
+}
+
+/// Counts one call waiting for an old-data permit until dropped, so cancelled waits end too.
+pub(crate) struct OldDataWaiter(());
+
+impl OldDataWaiter {
+    pub(crate) fn enter() -> Self {
+        metrics().rpc_old_data_waiters.inc();
+        Self(())
+    }
+}
+
+impl Drop for OldDataWaiter {
+    fn drop(&mut self) {
+        metrics().rpc_old_data_waiters.dec();
+    }
 }
 
 pub(crate) fn inflation_reward_rejection(reason: &str) {

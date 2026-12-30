@@ -15,6 +15,7 @@ mod get_block_request_shape;
 mod get_block_rewards_size;
 mod get_transaction_inline_hydration;
 mod latest_slot;
+mod old_data_admission;
 #[cfg(feature = "grpc-head-cache")]
 pub(crate) mod replay_tip;
 #[cfg(feature = "disk-cache")]

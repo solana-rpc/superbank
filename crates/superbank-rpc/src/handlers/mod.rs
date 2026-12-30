@@ -1074,6 +1074,7 @@ async fn dispatch_json_rpc_request(
     let params = req.params;
     let method_str = method.as_str();
     let backend_admission = state.clickhouse.backend_admission.clone();
+    let old_data_admission = state.clickhouse.old_data_admission.clone();
     let dispatch = Box::pin(async {
         match method_str {
             "getSignaturesForAddress" => {
@@ -1127,8 +1128,11 @@ async fn dispatch_json_rpc_request(
             _ => Ok(optional_method(&state, method_str, id_for_dispatch, params)),
         }
     });
-    let dispatch =
-        crate::admission::backend_request_scope(backend_admission, mark_handler_polls(dispatch));
+    let dispatch = crate::admission::backend_request_scope(
+        backend_admission,
+        old_data_admission,
+        mark_handler_polls(dispatch),
+    );
     // A batch item keeps the deadline of its batch envelope.
     let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
     let dispatch = crate::admission::deadline::with_request_deadline(deadline, dispatch);

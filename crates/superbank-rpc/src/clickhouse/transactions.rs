@@ -20,6 +20,7 @@ use super::QueryFreshnessClass;
 use super::cache::{CacheStart, SignatureBytes};
 use super::client::{ClickHouseClient, execute_shard_tcp_query_block};
 use super::constants::SLOT_SHARD_DIVISOR;
+use super::old_data::{OldDataReach, old_part, recent_part, transactions_page_reach};
 use super::queries::{
     TRANSACTION_SELECT_COLUMNS, TransactionsForAddressTables,
     build_transactions_by_slot_signatures_query, build_transactions_for_address_hot_query,
@@ -369,7 +370,43 @@ impl ClickHouseClient {
         }
     }
 
+    /// One page. Under an old-data limit on address pages, a descending page that can cross the
+    /// boundary is read in two parts, and only the older part, when the page still needs it,
+    /// takes a permit.
     pub async fn get_transactions_for_address_signatures(
+        &self,
+        query: &TransactionsForAddressQuery,
+    ) -> ProcessingResult<(Vec<TransactionsForAddressRecord>, QueryTimings)> {
+        const OPERATION: &str = "get_transactions_for_address_signatures";
+        // Boxed, because each await below would otherwise hold its own copy of a large future.
+        let page = async |query: &TransactionsForAddressQuery| {
+            Box::pin(self.read_transactions_for_address_page(query)).await
+        };
+        let Some(before_slot) = self.address_page_split_slot() else {
+            return page(query).await;
+        };
+        match transactions_page_reach(query, before_slot) {
+            OldDataReach::Recent => page(query).await,
+            OldDataReach::Old => {
+                self.admit_old_data(OPERATION, 0).await?;
+                page(query).await
+            }
+            OldDataReach::Crosses => {
+                let (mut records, mut timings) = page(&recent_part(query, before_slot)).await?;
+                let missing = query.limit.saturating_sub(records.len() as u64);
+                if missing > 0 {
+                    self.admit_old_data(OPERATION, 0).await?;
+                    let older = old_part(query, before_slot, missing);
+                    let (older, older_timings) = page(&older).await?;
+                    records.extend(older);
+                    timings.add(older_timings);
+                }
+                Ok((records, timings))
+            }
+        }
+    }
+
+    async fn read_transactions_for_address_page(
         &self,
         query: &TransactionsForAddressQuery,
     ) -> ProcessingResult<(Vec<TransactionsForAddressRecord>, QueryTimings)> {
@@ -615,6 +652,10 @@ impl ClickHouseClient {
             .filter(|(slot, _, signature)| seen.insert((*slot, signature.as_str())))
             .map(|(slot, idx, signature)| transaction_lookup_key(*slot, Some(*idx), signature))
             .collect::<ProcessingResult<Vec<_>>>()?;
+        if let Some(lowest_slot) = pairs.iter().map(|(slot, _, _)| *slot).min() {
+            self.admit_old_data("get_transactions_by_positions", lowest_slot)
+                .await?;
+        }
         self.with_http_query_timeout("get_transactions_by_positions", async {
             let mut records = Vec::with_capacity(pairs.len());
             let mut timings = QueryTimings::zero();
@@ -720,6 +761,9 @@ impl ClickHouseClient {
             let Some(position) = slot_opt else {
                 return Ok((None, timings, source));
             };
+            // The signature lookup above has no slot to classify; the payload read does.
+            self.admit_old_data("get_transaction_by_signature", position.slot)
+                .await?;
             let _http_permit = self.acquire_http_query_permit().await?;
             let (record, payload_timings) = self
                 .fetch_transaction_at_position(&signature_literal, position)
@@ -854,6 +898,8 @@ impl ClickHouseClient {
         signature: &str,
         position: SignatureSlot,
     ) -> ProcessingResult<(Option<StoredTransactionRecord>, QueryTimings)> {
+        self.admit_old_data("get_transaction_by_signature_and_position", position.slot)
+            .await?;
         self.with_http_query_timeout("get_transaction_by_signature_and_position", async {
             let (_, literal) = decode_transaction_signature(signature)?;
             self.fetch_transaction_at_position(&literal, position).await
@@ -986,6 +1032,8 @@ impl ClickHouseClient {
         signature: &str,
         slot: u64,
     ) -> ProcessingResult<(Option<StoredTransactionRecord>, QueryTimings)> {
+        self.admit_old_data("get_transaction_by_signature_and_slot", slot)
+            .await?;
         self.with_http_query_timeout("get_transaction_by_signature_and_slot", async {
             let (_signature_bytes, signature_literal) = decode_transaction_signature(signature)?;
             let build_query = |table: &str, settings_clause: &str| {

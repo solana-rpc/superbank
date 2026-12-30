@@ -14,6 +14,7 @@ mod inflation_response_cache;
 #[cfg(feature = "disk-cache")]
 mod local_transaction;
 mod metadata_decode;
+mod old_data;
 mod owner_shard;
 mod queries;
 pub(crate) mod read_query;
