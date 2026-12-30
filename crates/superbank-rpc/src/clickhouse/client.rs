@@ -600,6 +600,9 @@ fn is_https_url(url: &str) -> bool {
 ///
 /// An `https://` URL connects over rustls and refuses plain HTTP. Any other URL keeps the plain
 /// HTTP connector.
+///
+/// Every query asks for LZ4 responses, the only codec this client decodes. The server picks the
+/// codec, and ClickHouse 26.9 changed its default from LZ4 to ZSTD.
 pub(super) fn build_clickhouse_http_client(
     url: &str,
     database: &str,
@@ -626,7 +629,10 @@ pub(super) fn build_clickhouse_http_client(
         connector.enforce_http(true);
         HttpClient::with_http_client(pool.build(connector))
     };
-    let mut client = client.with_url(url).with_database(database);
+    let mut client = client
+        .with_url(url)
+        .with_database(database)
+        .with_setting("network_compression_method", "LZ4");
 
     if !username.is_empty() {
         client = client.with_user(username);
@@ -2855,6 +2861,117 @@ mod tests {
     #[tokio::test]
     async fn http_url_sends_plain_http() {
         assert_eq!(first_bytes_sent("http").await, b"POST");
+    }
+
+    #[tokio::test]
+    async fn startup_reads_ask_for_lz4_responses() {
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new().fallback({
+            let requests = requests.clone();
+            move |uri: axum::http::Uri| async move {
+                requests.lock().unwrap().push(uri.to_string());
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // The empty reply fails startup; only the requests matter here.
+        let mut client = startup_client(&url, "default");
+        assert!(client.create_tables().await.is_err());
+        server.abort();
+
+        let requests = requests.lock().unwrap();
+        assert!(!requests.is_empty());
+        for request in requests.iter() {
+            assert!(request.contains("compress=1"), "{request}");
+            assert!(
+                request.contains("network_compression_method=LZ4"),
+                "{request}"
+            );
+        }
+    }
+
+    /// The production client with compression on. The `clickhouse` crate's `test-util` feature
+    /// turns it off by default.
+    fn startup_client(url: &str, user: &str) -> ClickHouseClient {
+        let mut client = ClickHouseClient::new(
+            url,
+            "default",
+            user,
+            "",
+            ClickHouseClientOptions::new(
+                RoutingPolicy {
+                    transport: RoutingTransport::Http,
+                    scope: RoutingScope::Distributed,
+                },
+                None,
+                Vec::new(),
+                "default.gsfa_hot".to_string(),
+                "default.gsfa_hot_local".to_string(),
+            ),
+        );
+        let http = client.client.clone();
+        client.set_http_client_for_tests(http.with_compression(clickhouse::Compression::Lz4));
+        client
+    }
+
+    /// Starts as a user with the server's default settings and as a `readonly=2` user. Servers
+    /// before ClickHouse 26.9 always answer in LZ4, so use a newer one to exercise the setting.
+    #[tokio::test]
+    #[ignore = "requires SUPERBANK_STARTUP_CLICKHOUSE_TEST_URL pointing to a disposable ClickHouse"]
+    async fn startup_works_with_default_settings_and_readonly_users_clickhouse() {
+        let url = std::env::var("SUPERBANK_STARTUP_CLICKHOUSE_TEST_URL")
+            .expect("set SUPERBANK_STARTUP_CLICKHOUSE_TEST_URL");
+        let http = reqwest::Client::new();
+        let execute = |sql: String| {
+            let request = http.post(&url).body(sql);
+            async move {
+                let response = request.send().await.expect("request");
+                let status = response.status();
+                let body = response.text().await.unwrap();
+                assert!(status.is_success(), "ClickHouse {status}: {body}");
+            }
+        };
+        let name = format!(
+            "startup_{}_{}",
+            std::process::id(),
+            crate::util::current_time_millis()
+        );
+        execute(format!("CREATE DATABASE {name}")).await;
+        for ddl in [
+            include_str!("../../../../ddl/local/transactions.sql"),
+            include_str!("../../../../ddl/local/blocks_metadata.sql"),
+            include_str!("../../../../ddl/local/signatures.sql"),
+            include_str!("../../../../ddl/local/gsfa.sql"),
+            include_str!("../../../../ddl/local/token_owner_activity.sql"),
+        ] {
+            for statement in ddl.replace("default.", &format!("{name}.")).split(";\n") {
+                if !statement.trim().is_empty() {
+                    execute(statement.to_string()).await;
+                }
+            }
+        }
+
+        let users = [("plain", ""), ("readonly", "SETTINGS readonly = 2")];
+        let mut results = Vec::new();
+        for (label, settings) in users {
+            let user = format!("{name}_{label}");
+            execute(format!("CREATE USER {user} {settings}")).await;
+            execute(format!("GRANT SELECT, REMOTE ON *.* TO {user}")).await;
+            let mut client = startup_client(&url, &user);
+            client.transaction_table = format!("{name}.transactions");
+            client.blocks_metadata_table = format!("{name}.blocks_metadata");
+            client.signature_statuses_table = format!("{name}.signatures");
+            client.gsfa_table = format!("{name}.gsfa");
+            client.token_owner_activity_table = format!("{name}.token_owner_activity");
+            results.push((label, client.create_tables().await));
+            execute(format!("DROP USER {user}")).await;
+        }
+        execute(format!("DROP DATABASE {name}")).await;
+        for (label, result) in results {
+            assert!(result.is_ok(), "{label}: {result:?}");
+        }
     }
 
     #[tokio::test]

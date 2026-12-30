@@ -131,7 +131,9 @@ Each read receives a required query ID with a random process namespace and monot
 counter, preventing collisions across instances sharing a prefix or container PID.
 Each read also receives HTTP parameters `readonly=2` and
 `cancel_http_readonly_queries_on_client_close=1`. These settings apply to the individual
-read; the shared application client and write profile remain writable. Primary and
+read; the shared application client and write profile remain writable. Every HTTP query also sends
+`network_compression_method=LZ4`, because the client only decodes LZ4 and ClickHouse 26.9 and newer
+default to ZSTD. Primary and
 shard reads also receive HTTP parameters `max_execution_time` and `receive_timeout`, both
 equal to their deadline rounded up to whole seconds; a statement's own
 `SETTINGS max_execution_time` (derived from the same or a shorter budget) takes precedence.
